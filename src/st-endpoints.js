@@ -25,6 +25,7 @@ const FAST_CHARACTER_CACHE_DATABASE = 'baibaoku.internal';
 const FAST_CHARACTER_CACHE_STORE = 'character-fast-all';
 const FAST_CHARACTER_CACHE_VERSION = 1;
 const FAST_CHARACTER_CACHE_PAGE_SIZE = 1000;
+const FAST_CHARACTER_PARSE_CONCURRENCY = 16;
 const SETTINGS_FAST_CONFIG_DATABASE = 'baibaoku.internal';
 const SETTINGS_FAST_CONFIG_STORE = 'fast-config';
 const SETTINGS_FAST_CONFIG_KEY = 'global';
@@ -341,8 +342,8 @@ async function updateCacheForUser(req, manager, userHandle, charactersDir) {
             }
         }
 
-        // Parse changed/new files
-        const parsePromises = [];
+        // Parse changed/new files with bounded concurrency to cap peak memory on cold scans
+        const filesToParse = [];
         for (const result of statResults) {
             if (result.error) continue;
 
@@ -351,29 +352,28 @@ async function updateCacheForUser(req, manager, userHandle, charactersDir) {
 
             // If not in cache, or file metadata differs
             if (!cachedItem || stat.mtimeMs !== cachedItem.mtime || stat.size !== cachedItem.size) {
-                const filePath = path.join(charactersDir, filename);
-                const parseTask = async () => {
-                    try {
-                        const rawDataStr = await parse(filePath, 'png');
-                        if (rawDataStr) {
-                            const shallowData = await formatShallowCharacter(filename, stat, rawDataStr, chatsDir, cachedItem?.data?._chatStats);
-                            const item = {
-                                mtime: stat.mtimeMs,
-                                size: stat.size,
-                                data: shallowData,
-                            };
-                            cache.set(filename, item);
-                            updatedItems.push({ filename, item });
-                        }
-                    } catch (e) {
-                        console.warn(`[baibaoku] Failed to parse character ${filename}:`, e.message);
-                    }
-                };
-                parsePromises.push(parseTask());
+                filesToParse.push({ filename, stat, cachedItem });
             }
         }
 
-        await Promise.all(parsePromises);
+        await mapFastSearchLimited(filesToParse, FAST_CHARACTER_PARSE_CONCURRENCY, async ({ filename, stat, cachedItem }) => {
+            const filePath = path.join(charactersDir, filename);
+            try {
+                const rawDataStr = await parse(filePath, 'png');
+                if (rawDataStr) {
+                    const shallowData = await formatShallowCharacter(filename, stat, rawDataStr, chatsDir, cachedItem?.data?._chatStats);
+                    const item = {
+                        mtime: stat.mtimeMs,
+                        size: stat.size,
+                        data: shallowData,
+                    };
+                    cache.set(filename, item);
+                    updatedItems.push({ filename, item });
+                }
+            } catch (e) {
+                console.warn(`[baibaoku] Failed to parse character ${filename}:`, e.message);
+            }
+        });
     }
 
     // 4. Handle chats directory changes (independent of characters)

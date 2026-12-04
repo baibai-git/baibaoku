@@ -5,6 +5,7 @@ import { VectorStore } from './vector-store.js';
 import { installEarlyBridge } from './early-bridge-installer.js';
 import { closeExtensionManager, initExtensionManager } from './extension-manager/index.js';
 import { installOpenAITokenizerBridge } from './openai-tokenizer-bridge-installer.js';
+import { installPngTextPatch, uninstallPngTextPatch } from './png-text-patch.js';
 import { installRegexBridge } from './regex-bridge-installer.js';
 import { installThemeBridge } from './theme-bridge-installer.js';
 import { installWorldInfoTokenizerBridge } from './world-info-tokenizer-bridge-installer.js';
@@ -14,6 +15,7 @@ const manager = new DatabaseManager();
 const vectorStore = new VectorStore(manager);
 
 export async function init(router) {
+    installPngTextPatch();
     registerApi(router, manager, vectorStore);
     await initExtensionManager(router);
     installEarlyBridge();
@@ -30,5 +32,6 @@ export async function exit() {
         console.warn('[BaiBaoKu] 关闭扩展管理失败:', error?.message ?? error);
     }
     closeStEndpointCaches();
+    uninstallPngTextPatch();
     manager.closeAll();
 }

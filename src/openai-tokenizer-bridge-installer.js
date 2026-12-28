@@ -10,8 +10,8 @@ const BRIDGE_BLOCK_PATTERN = new RegExp(
     'g',
 );
 
-export function installOpenAITokenizerBridge() {
-    const openaiPath = getOpenAIPath();
+export function installOpenAITokenizerBridge(options = {}) {
+    const openaiPath = getOpenAIPath(options.root);
 
     try {
         const originalSource = fs.readFileSync(openaiPath, 'utf8');
@@ -73,9 +73,8 @@ export function patchOpenAIJs(source) {
     return cleanedSource.replace(anchor, `${newline}${bridgeBlock}        // Fill the chat completion with as much context as the budget allows`);
 }
 
-function getOpenAIPath() {
-    const pluginDir = path.dirname(fileURLToPath(import.meta.url));
-    const sillyTavernRoot = path.resolve(pluginDir, '..', '..', '..');
+function getOpenAIPath(root = null) {
+    const sillyTavernRoot = root ? path.resolve(root) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
     return path.join(sillyTavernRoot, 'public', 'scripts', 'openai.js');
 }

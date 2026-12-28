@@ -15,8 +15,8 @@ const BRIDGE_BLOCK_PATTERN = new RegExp(
 const ANCHOR = "    console.log('theme applied: ' + name);\n}";
 const ANCHOR_CRLF = "    console.log('theme applied: ' + name);\r\n}";
 
-export function installThemeBridge() {
-    const powerUserPath = getPowerUserPath();
+export function installThemeBridge(options = {}) {
+    const powerUserPath = getPowerUserPath(options.root);
 
     try {
         const originalSource = fs.readFileSync(powerUserPath, 'utf8');
@@ -72,9 +72,8 @@ export function patchPowerUserJs(source) {
     return cleanedSource.replace(anchor, `${anchor}${bridgeBlock}`);
 }
 
-function getPowerUserPath() {
-    const pluginDir = path.dirname(fileURLToPath(import.meta.url));
-    const sillyTavernRoot = path.resolve(pluginDir, '..', '..', '..');
+function getPowerUserPath(root = null) {
+    const sillyTavernRoot = root ? path.resolve(root) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
     return path.join(sillyTavernRoot, 'public', 'scripts', 'power-user.js');
 }

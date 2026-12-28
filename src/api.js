@@ -20,6 +20,7 @@ import {
     normalizeSetManyEntries,
 } from './validate.js';
 import { registerStEndpoints } from './st-endpoints.js';
+import { registerStUpdaterRoutes } from './st-updater.js';
 import { registerVectorRoutes } from './vector-routes.js';
 import {
     deletePresetBackup,
@@ -32,6 +33,7 @@ import {
 
 export function registerApi(router, manager, vectorStore) {
     registerStEndpoints(router, manager);
+    registerStUpdaterRoutes(router);
     if (vectorStore) registerVectorRoutes(router, vectorStore);
 
     router.get('/health', route(async (req, res) => {
@@ -209,7 +211,7 @@ async function getStatusPayload(req, manager) {
         id: PLUGIN_ID,
         name: PLUGIN_NAME,
         version: PLUGIN_VERSION,
-        capabilities: { saveGenerateCompleteResponseTool: true, regexBridge: true, extensionManager: true },
+        capabilities: { saveGenerateCompleteResponseTool: true, regexBridge: true, extensionManager: true, stUpdater: true },
         apiVersion: API_VERSION,
         storage: 'per-user',
         user: req.user?.profile?.handle ?? null,

@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import bytes from 'bytes';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
@@ -62,11 +64,18 @@ const FAST_CHAT_GET_DEFAULT_THRESHOLD_BYTES = 2 * 1024 * 1024;
 const FAST_CHAT_GET_DEFAULT_INITIAL_MESSAGES = 5;
 const SETTINGS_TEXT_PERSIST_VERSION = 1;
 const SETTINGS_TEXT_PERSIST_FILE = 'settings-text-v1.json';
-const SETTINGS_PAYLOAD_PERSIST_VERSION = 2;
+const SETTINGS_PAYLOAD_PERSIST_VERSION = 3;
 const SETTINGS_PAYLOAD_PERSIST_FILE = 'settings-payload-v1.json';
-const SETTINGS_RESPONSE_PERSIST_VERSION = 1;
+const SETTINGS_RESPONSE_PERSIST_VERSION = 2;
 const SETTINGS_RESPONSE_META_FILE = 'settings-response-v1.json';
 const SETTINGS_RESPONSE_BODY_FILE = 'settings-response-v1.body';
+const SETTINGS_RESPONSE_GZIP_FILE = 'settings-response-v1.body.gz';
+const SETTINGS_RESPONSE_GZIP_LEVEL = 3;
+const SETTINGS_PAYLOAD_PERSIST_DEBOUNCE_MS = 1500;
+const SETTINGS_RESPONSE_PERSIST_DEBOUNCE_MS = 1500;
+const SETTINGS_RESPONSE_WARMUP_DEBOUNCE_MS = 2000;
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
 const SETTINGS_THEME_MODE_FULL = 'full';
 const SETTINGS_THEME_MODE_LAZY = 'lazy';
 const SETTINGS_LAZY_THEME_MARKER = '__baibaokuLazyTheme';
@@ -103,8 +112,11 @@ const settingsUpdateLocks = new Map();
 const settingsFileCaches = new Map();
 // Lock structure: Map<userHandle, Promise<Object>>
 const settingsSaveLocks = new Map();
-// Cache structure: Map<userHandle, { key: string, text: string }>
+// Cache structure: Map<userHandle, { key: string, gzipBuffer?: Buffer, text?: string, gzipPromise?: Promise<Buffer> }>
 const settingsResponseCaches = new Map();
+// Debounce timers for settings response persistence and warmup per user.
+const settingsResponsePersistTimers = new Map();
+const settingsResponseWarmupTimers = new Map();
 // Scheduler structure: Map<userHandle, { lastBackupAt: number, timer: Timeout|null, pendingPayload: Object|null }>
 const settingsBackupSchedulers = new Map();
 // Cache structure: Map<userHandle, string> (content hash of the last backed-up settings)
@@ -1729,6 +1741,10 @@ function getSettingsResponseBodyPath(req) {
     return path.join(getBaibaokuCacheDirectory(req), SETTINGS_RESPONSE_BODY_FILE);
 }
 
+function getSettingsResponseGzipPath(req) {
+    return path.join(getBaibaokuCacheDirectory(req), SETTINGS_RESPONSE_GZIP_FILE);
+}
+
 function cacheSettingsText(userHandle, settingsPath, text, stat) {
     settingsFileCaches.set(userHandle, {
         path: settingsPath,
@@ -2023,6 +2039,8 @@ function getSettingsUserCache(userHandle) {
         settingsUserCaches.set(userHandle, {
             userHandle,
             sections: new Map(),
+            dirtySections: new Set(),
+            worldNamesDirty: true,
             payload: null,
             payloadDirty: true,
             payloadDirtyReason: 'initial',
@@ -2033,6 +2051,7 @@ function getSettingsUserCache(userHandle) {
             payloadThemeCurrentName: '',
             payloadPersistedBuiltAt: 0,
             payloadPersistPromise: null,
+            payloadPersistTimer: null,
             payloadWatchers: new Map(),
             payloadWatchAttempted: false,
         });
@@ -2040,6 +2059,22 @@ function getSettingsUserCache(userHandle) {
 
     return settingsUserCaches.get(userHandle);
 }
+
+const SETTINGS_PRESET_SECTIONS = [
+    { sectionName: 'koboldai_settings', contentsKey: 'koboldai_settings', namesKey: 'koboldai_setting_names', dirKey: 'koboldAI_Settings' },
+    { sectionName: 'novelai_settings', contentsKey: 'novelai_settings', namesKey: 'novelai_setting_names', dirKey: 'novelAI_Settings' },
+    { sectionName: 'openai_settings', contentsKey: 'openai_settings', namesKey: 'openai_setting_names', dirKey: 'openAI_Settings' },
+    { sectionName: 'textgenerationwebui_presets', contentsKey: 'textgenerationwebui_presets', namesKey: 'textgenerationwebui_preset_names', dirKey: 'textGen_Settings' },
+];
+
+const SETTINGS_PARSED_SECTIONS = [
+    { sectionName: 'movingUIPresets', dirKey: 'movingUI' },
+    { sectionName: 'quickReplyPresets', dirKey: 'quickreplies' },
+    { sectionName: 'instruct', dirKey: 'instruct' },
+    { sectionName: 'context', dirKey: 'context' },
+    { sectionName: 'sysprompt', dirKey: 'sysprompt' },
+    { sectionName: 'reasoning', dirKey: 'reasoning' },
+];
 
 function getSettingsPayloadWatchTargets(directories) {
     return [
@@ -2058,11 +2093,36 @@ function getSettingsPayloadWatchTargets(directories) {
     ].filter(target => target.directoryPath);
 }
 
-function markSettingsPayloadDirty(userCache, reason = 'unknown') {
-    userCache.payloadDirty = true;
+function markSettingsPayloadDirty(userCache, reason = 'unknown', options = {}) {
+    const sectionName = options.sectionName || null;
+    const worldNamesOnly = options.worldNamesOnly === true;
+
+    if (worldNamesOnly) {
+        userCache.worldNamesDirty = true;
+    } else if (sectionName) {
+        userCache.dirtySections.add(sectionName);
+    } else {
+        userCache.payloadDirty = true;
+        userCache.worldNamesDirty = true;
+    }
+
     userCache.payloadDirtyReason = reason;
     userCache.payloadDirtyAt = Date.now();
     settingsResponseCaches.delete(userCache.userHandle);
+}
+
+function sameStringArray(left, right) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
+        return false;
+    }
+
+    for (let i = 0; i < left.length; i += 1) {
+        if (left[i] !== right[i]) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 function delay(ms) {
@@ -2078,7 +2138,11 @@ async function handleSettingsPayloadWatchEvent(userCache, target, eventType, fil
     const reason = formatSettingsWatchReason(target, eventType, filenameText);
 
     if (!filenameText) {
-        markSettingsPayloadDirty(userCache, `${reason}:unknown-file`);
+        if (!target.sectionName) {
+            markSettingsPayloadDirty(userCache, `${reason}:unknown-file`, { worldNamesOnly: true });
+        } else {
+            markSettingsPayloadDirty(userCache, `${reason}:unknown-file`, { sectionName: target.sectionName });
+        }
         return;
     }
 
@@ -2086,8 +2150,32 @@ async function handleSettingsPayloadWatchEvent(userCache, target, eventType, fil
         return;
     }
 
+    // Worlds directory only contributes `world_names` (list of .json basenames) to settings/get.
+    // Editing entries inside an existing world book does NOT change `world_names` and must not
+    // invalidate the cached settings payload or response!
     if (!target.sectionName) {
-        markSettingsPayloadDirty(userCache, reason);
+        if (userCache.payload && Array.isArray(userCache.payload.world_names)) {
+            const nextWorldNames = await readWorldNames(target.directoryPath);
+            if (sameStringArray(userCache.payload.world_names, nextWorldNames)) {
+                return;
+            }
+            userCache.payload = {
+                ...userCache.payload,
+                world_names: nextWorldNames,
+            };
+            userCache.worldNamesDirty = false;
+            userCache.payloadBuiltAt = Date.now();
+            userCache.payloadCacheKey = computeSettingsPayloadCacheKey(userCache, userCache.payload);
+            settingsResponseCaches.delete(userCache.userHandle);
+            if (userCache.lastPersistReq) {
+                ensureSettingsPayloadPersisted(userCache.lastPersistReq, userCache.userHandle);
+                scheduleSettingsResponseWarmup(userCache.lastPersistReq, userCache.userHandle, 'watch-worlds');
+            }
+            return;
+        }
+
+        // Only mark dirty if we don't have a payload yet or world_names is missing.
+        markSettingsPayloadDirty(userCache, reason, { worldNamesOnly: true });
         return;
     }
 
@@ -2104,7 +2192,7 @@ async function handleSettingsPayloadWatchEvent(userCache, target, eventType, fil
         file = await fs.promises.readFile(filePath, 'utf8');
     } catch {
         if (cached) {
-            markSettingsPayloadDirty(userCache, `${reason}:missing`);
+            markSettingsPayloadDirty(userCache, `${reason}:missing`, { sectionName: target.sectionName });
         }
         return;
     }
@@ -2117,7 +2205,7 @@ async function handleSettingsPayloadWatchEvent(userCache, target, eventType, fil
         return;
     }
 
-    markSettingsPayloadDirty(userCache, reason);
+    markSettingsPayloadDirty(userCache, reason, { sectionName: target.sectionName });
 }
 
 function ensureSettingsPayloadWatchers(userCache, directories) {
@@ -2178,6 +2266,8 @@ function canUseCachedSettingsPayload(userCache, options = {}) {
     return Boolean(
         userCache.payload
         && !userCache.payloadDirty
+        && !userCache.worldNamesDirty
+        && userCache.dirtySections.size === 0
         && userCache.payloadThemeMode === payloadOptions.themeMode
         && userCache.payloadThemeCurrentName === payloadOptions.currentThemeName,
     );
@@ -2472,13 +2562,13 @@ async function readThemeByName(userCache, directoryPath, themeName) {
 }
 
 async function invalidateCachedSettingsPayloadIfThemeDirectoryChanged(userCache, directoryPath) {
-    if (!userCache.payload || userCache.payloadDirty || !directoryPath) {
+    if (!userCache.payload || userCache.payloadDirty || userCache.dirtySections.has('themes') || !directoryPath) {
         return false;
     }
 
     const sectionCache = userCache.sections.get('themes');
     if (!sectionCache) {
-        markSettingsPayloadDirty(userCache, 'theme-directory-signature-missing');
+        markSettingsPayloadDirty(userCache, 'theme-directory-signature-missing', { sectionName: 'themes' });
         return true;
     }
 
@@ -2496,7 +2586,7 @@ async function invalidateCachedSettingsPayloadIfThemeDirectoryChanged(userCache,
     });
 
     if (changed) {
-        markSettingsPayloadDirty(userCache, 'theme-directory-signature-changed');
+        markSettingsPayloadDirty(userCache, 'theme-directory-signature-changed', { sectionName: 'themes' });
     }
 
     return changed;
@@ -2676,6 +2766,82 @@ function restorePersistedSectionCache(userCache, sectionName, persistedSection) 
     return true;
 }
 
+function buildSettingsPayloadFromSectionCaches(userCache, worldNames, payloadOptions) {
+    const payload = {
+        world_names: Array.isArray(worldNames) ? worldNames : [],
+    };
+
+    for (const preset of SETTINGS_PRESET_SECTIONS) {
+        const sectionCache = getSettingsSectionCache(userCache, preset.sectionName);
+        const files = Array.from(sectionCache.keys()).sort((a, b) => a.localeCompare(b));
+        const fileContents = [];
+        const fileNames = [];
+        for (const filename of files) {
+            const entry = sectionCache.get(filename);
+            if (!entry || typeof entry.value !== 'string') {
+                return null;
+            }
+            fileContents.push(entry.value);
+            fileNames.push(entry.name);
+        }
+        payload[preset.contentsKey] = fileContents;
+        payload[preset.namesKey] = fileNames;
+    }
+
+    for (const parsed of SETTINGS_PARSED_SECTIONS) {
+        const sectionCache = getSettingsSectionCache(userCache, parsed.sectionName);
+        const files = Array.from(sectionCache.keys()).sort();
+        const items = [];
+        for (const filename of files) {
+            const entry = sectionCache.get(filename);
+            if (!entry || entry.value === undefined) {
+                return null;
+            }
+            items.push(entry.value);
+        }
+        payload[parsed.sectionName] = items;
+    }
+
+    const themeCache = getSettingsSectionCache(userCache, 'themes');
+    const themeFiles = Array.from(themeCache.keys()).sort();
+    if (payloadOptions.themeMode === SETTINGS_THEME_MODE_LAZY) {
+        const entries = themeFiles
+            .map(filename => themeCache.get(filename))
+            .filter(Boolean);
+        const firstThemeName = entries[0]?.name || '';
+        const wantedFull = new Set();
+        if (firstThemeName) wantedFull.add(firstThemeName);
+        if (payloadOptions.currentThemeName && entries.some(entry => entry.name === payloadOptions.currentThemeName)) {
+            wantedFull.add(payloadOptions.currentThemeName);
+        }
+
+        const fullThemesByName = new Map();
+        for (const entry of entries) {
+            if (wantedFull.has(entry.name) && entry.value && !fullThemesByName.has(entry.name)) {
+                fullThemesByName.set(entry.name, entry.value);
+            }
+        }
+        for (const name of wantedFull) {
+            if (!fullThemesByName.has(name)) {
+                return null;
+            }
+        }
+        payload.themes = entries.map(entry => fullThemesByName.get(entry.name) || makeLazyThemeStub(entry.name));
+    } else {
+        const themes = [];
+        for (const filename of themeFiles) {
+            const entry = themeCache.get(filename);
+            if (!entry || entry.value === undefined) {
+                return null;
+            }
+            themes.push(entry.value);
+        }
+        payload.themes = themes;
+    }
+
+    return payload;
+}
+
 async function restoreSettingsPayloadFromDisk(req, userHandle, directories, options = {}) {
     const payloadOptions = getSettingsPayloadOptions(options);
     const persistPath = getSettingsPayloadPersistPath(req);
@@ -2687,7 +2853,9 @@ async function restoreSettingsPayloadFromDisk(req, userHandle, directories, opti
         return false;
     }
 
-    if (persisted?.version !== SETTINGS_PAYLOAD_PERSIST_VERSION || !persisted.payload || !persisted.sections) {
+    const isV3 = persisted?.version === SETTINGS_PAYLOAD_PERSIST_VERSION && Boolean(persisted.sections);
+    const isLegacyV2 = persisted?.version === 2 && Boolean(persisted.payload && persisted.sections);
+    if (!isV3 && !isLegacyV2) {
         return false;
     }
 
@@ -2696,52 +2864,93 @@ async function restoreSettingsPayloadFromDisk(req, userHandle, directories, opti
         ? String(persisted.themeCurrentName || '')
         : '';
 
-    if (
-        persistedThemeMode !== payloadOptions.themeMode
-        || persistedThemeCurrentName !== payloadOptions.currentThemeName
-    ) {
-        if (payloadOptions.themeMode === SETTINGS_THEME_MODE_LAZY && persisted.sections?.themes) {
-            restorePersistedSectionCache(getSettingsUserCache(userHandle), 'themes', persisted.sections.themes);
-        }
-        return false;
-    }
-
-    const targets = getSettingsPayloadWatchTargets(directories);
-    const restoreState = { reconciled: false };
-
-    for (const target of targets) {
-        if (target.sectionName) {
-            const persistedSection = persisted.sections[target.sectionName];
-            if (!persistedSection || !await reconcilePersistedSectionSignature(target.directoryPath, persistedSection, restoreState)) {
-                return false;
+    const userCache = getSettingsUserCache(userHandle);
+    if (isLegacyV2) {
+        if (persistedThemeMode !== payloadOptions.themeMode || persistedThemeCurrentName !== payloadOptions.currentThemeName) {
+            if (payloadOptions.themeMode === SETTINGS_THEME_MODE_LAZY && persisted.sections?.themes) {
+                restorePersistedSectionCache(userCache, 'themes', persisted.sections.themes);
             }
-            continue;
-        }
-
-        const currentSignature = await getJsonDirectorySignature(target.directoryPath, {
-            caseInsensitiveExtension: true,
-        });
-        if (!sameDirectorySignature(currentSignature, persisted.worlds?.signature)) {
             return false;
         }
     }
 
-    const userCache = getSettingsUserCache(userHandle);
-    userCache.sections.clear();
+    const targets = getSettingsPayloadWatchTargets(directories);
+    const restoreState = { reconciled: false };
+    const matchedSections = new Set();
+    const mismatchedSections = new Set();
 
-    for (const [sectionName, persistedSection] of Object.entries(persisted.sections)) {
-        restorePersistedSectionCache(userCache, sectionName, persistedSection);
+    // Restore every individual section whose on-disk signature matches, even if another
+    // unrelated section (or world_names or currentThemeName) changed since last shutdown.
+    // This avoids re-reading 46MB of OpenAI presets just because one theme or world changed.
+    for (const target of targets) {
+        if (!target.sectionName) {
+            continue;
+        }
+        const persistedSection = persisted.sections[target.sectionName];
+        if (persistedSection && await reconcilePersistedSectionSignature(target.directoryPath, persistedSection, restoreState)) {
+            matchedSections.add(target.sectionName);
+        } else {
+            mismatchedSections.add(target.sectionName);
+        }
     }
 
-    userCache.payload = persisted.payload;
+    if (matchedSections.size === 0) {
+        return false;
+    }
+
+    userCache.sections.clear();
+    for (const sectionName of matchedSections) {
+        restorePersistedSectionCache(userCache, sectionName, persisted.sections[sectionName]);
+    }
+
+    const themeModeMatches = persistedThemeMode === payloadOptions.themeMode
+        && persistedThemeCurrentName === payloadOptions.currentThemeName;
+
+    if (!themeModeMatches) {
+        mismatchedSections.add('themes');
+    }
+
+    // Always read current world_names (readdir only, <1ms) instead of rejecting the entire cache
+    // when a world file's content/mtime changed or a world was added/deleted while offline.
+    const currentWorldNames = await readWorldNames(directories.worlds);
+
+    if (mismatchedSections.size > 0) {
+        // Partial restore: keep all matched section caches warm in memory so buildFastSettingsPayload
+        // only has to re-read the changed section(s)!
+        userCache.payload = null;
+        userCache.payloadDirty = true;
+        userCache.dirtySections = new Set(mismatchedSections);
+        userCache.worldNamesDirty = true;
+        return false;
+    }
+
+    const payload = isV3
+        ? buildSettingsPayloadFromSectionCaches(userCache, currentWorldNames, payloadOptions)
+        : { ...persisted.payload, world_names: currentWorldNames };
+    if (!payload) {
+        return false;
+    }
+
+    const persistedWorldNames = Array.isArray(persisted.worlds?.names)
+        ? persisted.worlds.names
+        : Array.isArray(persisted.payload?.world_names)
+            ? persisted.payload.world_names
+            : null;
+    const worldNamesChanged = !persistedWorldNames || !sameStringArray(persistedWorldNames, currentWorldNames);
+
+    userCache.payload = payload;
     userCache.payloadDirty = false;
+    userCache.dirtySections.clear();
+    userCache.worldNamesDirty = false;
     userCache.payloadDirtyReason = '';
     userCache.payloadDirtyAt = 0;
     userCache.payloadThemeMode = payloadOptions.themeMode;
     userCache.payloadThemeCurrentName = payloadOptions.currentThemeName;
-    userCache.payloadBuiltAt = Number(persisted.payloadBuiltAt) || Date.now();
-    userCache.payloadCacheKey = persisted.payloadCacheKey || computeSettingsPayloadCacheKey(userCache, persisted.payload);
-    userCache.payloadPersistedBuiltAt = restoreState.reconciled ? 0 : userCache.payloadBuiltAt;
+    userCache.payloadBuiltAt = (worldNamesChanged || isLegacyV2) ? Date.now() : (Number(persisted.payloadBuiltAt) || Date.now());
+    userCache.payloadCacheKey = (worldNamesChanged || isLegacyV2 || !persisted.payloadCacheKey)
+        ? computeSettingsPayloadCacheKey(userCache, payload)
+        : persisted.payloadCacheKey;
+    userCache.payloadPersistedBuiltAt = (restoreState.reconciled || worldNamesChanged || isLegacyV2) ? 0 : userCache.payloadBuiltAt;
     return true;
 }
 
@@ -2761,17 +2970,30 @@ function ensureSettingsPayloadPersisted(req, userHandle) {
         return userCache.payloadPersistPromise;
     }
 
-    userCache.payloadPersistPromise = new Promise(resolve => setTimeout(resolve, 0))
-        .then(() => persistSettingsPayloadToDisk(req, userHandle))
-        .catch((error) => {
-            console.warn('[baibaoku] Failed to persist settings payload cache:', error.message);
-            return false;
-        })
-        .finally(() => {
-            userCache.payloadPersistPromise = null;
-        });
+    if (userCache.payloadPersistTimer) {
+        clearTimeout(userCache.payloadPersistTimer);
+    }
 
-    return userCache.payloadPersistPromise;
+    // Debounce disk persistence so bursts of mutations (e.g. create + delete world info,
+    // batch preset edits) coalesce into a single background write instead of blocking the
+    // event loop repeatedly with 50MB JSON.stringify calls.
+    userCache.payloadPersistTimer = setTimeout(() => {
+        userCache.payloadPersistTimer = null;
+        if (userCache.payloadPersistPromise) {
+            return;
+        }
+        userCache.payloadPersistPromise = persistSettingsPayloadToDisk(req, userHandle)
+            .catch((error) => {
+                console.warn('[baibaoku] Failed to persist settings payload cache:', error.message);
+                return false;
+            })
+            .finally(() => {
+                userCache.payloadPersistPromise = null;
+            });
+    }, SETTINGS_PAYLOAD_PERSIST_DEBOUNCE_MS);
+    userCache.payloadPersistTimer.unref?.();
+
+    return null;
 }
 
 async function persistSettingsPayloadToDisk(req, userHandle) {
@@ -2788,15 +3010,13 @@ async function persistSettingsPayloadToDisk(req, userHandle) {
     const sections = {};
 
     for (const target of getSettingsPayloadWatchTargets(directories)) {
-        const signature = await getJsonDirectorySignature(target.directoryPath, {
-            caseInsensitiveExtension: !target.sectionName,
-        });
-
         if (!target.sectionName) {
-            sections.__worlds__ = { signature };
             continue;
         }
 
+        const signature = await getJsonDirectorySignature(target.directoryPath, {
+            caseInsensitiveExtension: false,
+        });
         const sectionCache = getSettingsSectionCache(userCache, target.sectionName);
         sections[target.sectionName] = {
             signature,
@@ -2804,6 +3024,8 @@ async function persistSettingsPayloadToDisk(req, userHandle) {
         };
     }
 
+    // v3 format omits the duplicate `payload` copy (~50% smaller file & 2x faster JSON.stringify);
+    // `payload` is deterministically reconstructed from `sections` + `worlds.names` on restore.
     const persistPayload = {
         version: SETTINGS_PAYLOAD_PERSIST_VERSION,
         savedAt: Date.now(),
@@ -2811,9 +3033,10 @@ async function persistSettingsPayloadToDisk(req, userHandle) {
         themeMode: payloadOptions.themeMode,
         themeCurrentName: payloadOptions.currentThemeName,
         payloadCacheKey: userCache.payloadCacheKey || computeSettingsPayloadCacheKey(userCache, cachedPayload),
-        sections: Object.fromEntries(Object.entries(sections).filter(([sectionName]) => sectionName !== '__worlds__')),
-        worlds: sections.__worlds__ || { signature: {} },
-        payload: cachedPayload,
+        sections,
+        worlds: {
+            names: Array.isArray(cachedPayload.world_names) ? cachedPayload.world_names : [],
+        },
     };
 
     if (!canUseCachedSettingsPayload(userCache, payloadOptions) || userCache.payload !== cachedPayload || userCache.payloadBuiltAt !== payloadBuiltAt) {
@@ -2829,6 +3052,7 @@ async function getFastSettingsPayload(req, userHandle, metrics = {}, options = {
     const userCache = getSettingsUserCache(userHandle);
     const directories = req.user.directories;
     const payloadOptions = getSettingsPayloadOptions(options);
+    userCache.lastPersistReq = { user: { directories } };
 
     ensureSettingsPayloadWatchers(userCache, directories);
 
@@ -2842,11 +3066,7 @@ async function getFastSettingsPayload(req, userHandle, metrics = {}, options = {
         return userCache.payload;
     }
 
-    if (
-        !userCache.payload
-        || userCache.payloadThemeMode !== payloadOptions.themeMode
-        || userCache.payloadThemeCurrentName !== payloadOptions.currentThemeName
-    ) {
+    if (!userCache.payload) {
         try {
             if (await restoreSettingsPayloadFromDisk(req, userHandle, directories, payloadOptions)) {
                 metrics.payloadCache = 'persistent-hit';
@@ -2858,12 +3078,107 @@ async function getFastSettingsPayload(req, userHandle, metrics = {}, options = {
         }
     }
 
+    // Also handle theme switch in memory without re-statting the 11 non-theme directories!
+    if (
+        userCache.payload
+        && !userCache.payloadDirty
+        && (
+            (userCache.payloadThemeMode === payloadOptions.themeMode
+                && userCache.payloadThemeCurrentName === payloadOptions.currentThemeName
+                && (userCache.worldNamesDirty || userCache.dirtySections.size > 0))
+            || userCache.payloadThemeMode !== payloadOptions.themeMode
+            || userCache.payloadThemeCurrentName !== payloadOptions.currentThemeName
+        )
+    ) {
+        if (
+            userCache.payloadThemeMode !== payloadOptions.themeMode
+            || userCache.payloadThemeCurrentName !== payloadOptions.currentThemeName
+        ) {
+            userCache.dirtySections.add('themes');
+        }
+        metrics.payloadCache = 'incremental';
+        metrics.payloadThemeMode = payloadOptions.themeMode;
+        metrics.payloadDirtyReason = userCache.payloadDirtyReason || '';
+        metrics.payloadDirtyAgeMs = userCache.payloadDirtyAt ? Date.now() - userCache.payloadDirtyAt : 0;
+        return refreshDirtySettingsPayloadSections(req, userHandle, payloadOptions);
+    }
+
     metrics.payloadCache = userCache.payload ? 'stale' : 'miss';
     metrics.payloadThemeMode = payloadOptions.themeMode;
     metrics.payloadDirtyReason = userCache.payloadDirtyReason || '';
     metrics.payloadDirtyAgeMs = userCache.payloadDirtyAt ? Date.now() - userCache.payloadDirtyAt : 0;
 
     return buildFastSettingsPayload(req, userHandle, payloadOptions);
+}
+
+async function refreshDirtySettingsPayloadSections(req, userHandle, options = {}) {
+    const userCache = getSettingsUserCache(userHandle);
+    const directories = req.user.directories;
+    const payloadOptions = getSettingsPayloadOptions(options);
+    const dirtySections = new Set(userCache.dirtySections);
+    const refreshWorlds = userCache.worldNamesDirty;
+    const nextPayload = { ...userCache.payload };
+    const tasks = [];
+
+    if (refreshWorlds) {
+        tasks.push(
+            readWorldNames(directories.worlds).then((worldNames) => {
+                nextPayload.world_names = worldNames;
+            }),
+        );
+    }
+
+    for (const preset of SETTINGS_PRESET_SECTIONS) {
+        if (!dirtySections.has(preset.sectionName)) {
+            continue;
+        }
+        tasks.push(
+            readCachedPresetDirectory(userCache, preset.sectionName, directories[preset.dirKey]).then((result) => {
+                nextPayload[preset.contentsKey] = result.fileContents;
+                nextPayload[preset.namesKey] = result.fileNames;
+            }),
+        );
+    }
+
+    for (const parsed of SETTINGS_PARSED_SECTIONS) {
+        if (!dirtySections.has(parsed.sectionName)) {
+            continue;
+        }
+        tasks.push(
+            readCachedParsedDirectory(userCache, parsed.sectionName, directories[parsed.dirKey]).then((items) => {
+                nextPayload[parsed.sectionName] = items;
+            }),
+        );
+    }
+
+    if (dirtySections.has('themes')) {
+        const themesPromise = payloadOptions.themeMode === SETTINGS_THEME_MODE_LAZY
+            ? readLazyThemeDirectory(userCache, directories.themes, payloadOptions.currentThemeName)
+            : readCachedParsedDirectory(userCache, 'themes', directories.themes);
+        tasks.push(
+            themesPromise.then((themes) => {
+                nextPayload.themes = themes;
+            }),
+        );
+    }
+
+    await Promise.all(tasks);
+
+    userCache.payload = nextPayload;
+    userCache.payloadDirty = false;
+    userCache.worldNamesDirty = false;
+    for (const sectionName of dirtySections) {
+        userCache.dirtySections.delete(sectionName);
+    }
+    userCache.payloadDirtyReason = '';
+    userCache.payloadDirtyAt = 0;
+    userCache.payloadThemeMode = payloadOptions.themeMode;
+    userCache.payloadThemeCurrentName = payloadOptions.currentThemeName;
+    userCache.payloadBuiltAt = Date.now();
+    userCache.payloadCacheKey = computeSettingsPayloadCacheKey(userCache, nextPayload);
+    ensureSettingsPayloadPersisted(req, userHandle);
+
+    return nextPayload;
 }
 
 async function buildFastSettingsPayload(req, userHandle, options = {}) {
@@ -2923,6 +3238,8 @@ async function buildFastSettingsPayload(req, userHandle, options = {}) {
 
     userCache.payload = payload;
     userCache.payloadDirty = false;
+    userCache.dirtySections.clear();
+    userCache.worldNamesDirty = false;
     userCache.payloadDirtyReason = '';
     userCache.payloadDirtyAt = 0;
     userCache.payloadThemeMode = payloadOptions.themeMode;
@@ -3049,42 +3366,105 @@ function getThirdPartyExtensionFolder(name) {
     return String(name || '').replace(/^third-party[\\/]/, '');
 }
 
-async function getFastSettingsResponse(req, userHandle, settingsInfo, cachedPayload, staticPayload) {
-    const key = getFastSettingsResponseKey(userHandle, settingsInfo, staticPayload);
-    const cached = settingsResponseCaches.get(userHandle);
-
-    if (cached?.key === key && typeof cached.text === 'string') {
-        return {
-            cacheHit: true,
-            cacheStatus: 'hit',
-            encoding: 'identity',
-            body: cached.text,
-        };
-    }
-
-    return restoreOrBuildFastSettingsResponseCache(req, userHandle, key, settingsInfo, cachedPayload, staticPayload);
+function acceptsGzipEncoding(req) {
+    const acceptEncoding = String(req?.headers?.['accept-encoding'] || '');
+    return /\bgzip\b/i.test(acceptEncoding);
 }
 
-async function restoreOrBuildFastSettingsResponseCache(req, userHandle, key, settingsInfo, cachedPayload, staticPayload) {
+async function ensureResponseCacheGzip(cache) {
+    if (!cache) {
+        return null;
+    }
+    if (Buffer.isBuffer(cache.gzipBuffer)) {
+        return cache.gzipBuffer;
+    }
+    if (cache.gzipPromise) {
+        return cache.gzipPromise;
+    }
+    if (typeof cache.text !== 'string') {
+        return null;
+    }
+
+    cache.gzipPromise = gzipAsync(Buffer.from(cache.text, 'utf8'), { level: SETTINGS_RESPONSE_GZIP_LEVEL })
+        .then((gzipBuffer) => {
+            cache.gzipBuffer = gzipBuffer;
+            // Release the raw multi-tens-of-MB UTF-8 string once compressed to cut V8 heap usage;
+            // non-gzip clients can still gunzip on demand.
+            cache.text = undefined;
+            return gzipBuffer;
+        })
+        .finally(() => {
+            cache.gzipPromise = null;
+        });
+
+    return cache.gzipPromise;
+}
+
+async function resolveResponseBody(cache, wantGzip) {
+    if (wantGzip) {
+        const gzipBuffer = await ensureResponseCacheGzip(cache);
+        if (Buffer.isBuffer(gzipBuffer)) {
+            return { encoding: 'gzip', body: gzipBuffer };
+        }
+    }
+
+    if (typeof cache.text === 'string') {
+        return { encoding: 'identity', body: cache.text };
+    }
+
+    if (Buffer.isBuffer(cache.gzipBuffer)) {
+        const raw = await gunzipAsync(cache.gzipBuffer);
+        return { encoding: 'identity', body: raw };
+    }
+
+    return null;
+}
+
+async function getFastSettingsResponse(req, userHandle, settingsInfo, cachedPayload, staticPayload) {
+    const key = getFastSettingsResponseKey(userHandle, settingsInfo, staticPayload);
+    const wantGzip = acceptsGzipEncoding(req);
+    const cached = settingsResponseCaches.get(userHandle);
+
+    if (cached?.key === key && (Buffer.isBuffer(cached.gzipBuffer) || typeof cached.text === 'string')) {
+        const resolved = await resolveResponseBody(cached, wantGzip);
+        if (resolved) {
+            return {
+                cacheHit: true,
+                cacheStatus: 'hit',
+                encoding: resolved.encoding,
+                body: resolved.body,
+            };
+        }
+    }
+
+    return restoreOrBuildFastSettingsResponseCache(req, userHandle, key, settingsInfo, cachedPayload, staticPayload, wantGzip);
+}
+
+async function restoreOrBuildFastSettingsResponseCache(req, userHandle, key, settingsInfo, cachedPayload, staticPayload, wantGzip = false) {
     const restored = await restoreFastSettingsResponseCache(req, userHandle, key);
     if (restored) {
-        return {
-            cacheHit: true,
-            cacheStatus: 'persistent-hit',
-            encoding: 'identity',
-            body: restored.text,
-        };
+        const resolved = await resolveResponseBody(restored, wantGzip);
+        if (resolved) {
+            return {
+                cacheHit: true,
+                cacheStatus: 'persistent-hit',
+                encoding: resolved.encoding,
+                body: resolved.body,
+            };
+        }
     }
 
     const nextCache = buildFastSettingsResponseCache(key, settingsInfo, cachedPayload, staticPayload);
     settingsResponseCaches.set(userHandle, nextCache);
+
+    const resolved = await resolveResponseBody(nextCache, wantGzip);
     schedulePersistFastSettingsResponse(req, userHandle, nextCache);
 
     return {
         cacheHit: false,
         cacheStatus: 'miss',
-        encoding: 'identity',
-        body: nextCache.text,
+        encoding: resolved ? resolved.encoding : 'identity',
+        body: resolved ? resolved.body : nextCache.text,
     };
 }
 
@@ -3108,7 +3488,7 @@ function buildFastSettingsResponseCache(key, settingsInfo, cachedPayload, static
         ...staticPayload,
     });
 
-    return { key, text };
+    return { key, text, gzipBuffer: null, gzipPromise: null };
 }
 
 async function restoreFastSettingsResponseCache(req, userHandle, key) {
@@ -3120,31 +3500,54 @@ async function restoreFastSettingsResponseCache(req, userHandle, key) {
         return null;
     }
 
-    if (meta?.version !== SETTINGS_RESPONSE_PERSIST_VERSION || meta.key !== key) {
+    if (meta?.key !== key) {
         return null;
     }
 
-    try {
-        const text = await fs.promises.readFile(getSettingsResponseBodyPath(req), 'utf8');
-        const cache = { key, text };
-        settingsResponseCaches.set(userHandle, cache);
-        return cache;
-    } catch {
-        return null;
+    if (meta?.version === SETTINGS_RESPONSE_PERSIST_VERSION && meta.encoding === 'gzip') {
+        try {
+            const gzipBuffer = await fs.promises.readFile(getSettingsResponseGzipPath(req));
+            const cache = { key, text: undefined, gzipBuffer, gzipPromise: null };
+            settingsResponseCaches.set(userHandle, cache);
+            return cache;
+        } catch {
+            return null;
+        }
     }
+
+    if (meta?.version === 1) {
+        try {
+            const text = await fs.promises.readFile(getSettingsResponseBodyPath(req), 'utf8');
+            const cache = { key, text, gzipBuffer: null, gzipPromise: null };
+            settingsResponseCaches.set(userHandle, cache);
+            return cache;
+        } catch {
+            return null;
+        }
+    }
+
+    return null;
 }
 
 function schedulePersistFastSettingsResponse(req, userHandle, responseCache) {
-    setTimeout(() => {
+    const existingTimer = settingsResponsePersistTimers.get(userHandle);
+    if (existingTimer) {
+        clearTimeout(existingTimer);
+    }
+
+    const timer = setTimeout(() => {
+        settingsResponsePersistTimers.delete(userHandle);
         void persistFastSettingsResponseToDisk(req, userHandle, responseCache)
             .catch((error) => {
                 console.warn('[baibaoku] Failed to persist settings response cache:', error.message);
             });
-    }, 0);
+    }, SETTINGS_RESPONSE_PERSIST_DEBOUNCE_MS);
+    timer.unref?.();
+    settingsResponsePersistTimers.set(userHandle, timer);
 }
 
 async function persistFastSettingsResponseToDisk(req, userHandle, responseCache) {
-    if (!responseCache?.key || typeof responseCache.text !== 'string') {
+    if (!responseCache?.key) {
         return false;
     }
 
@@ -3152,14 +3555,26 @@ async function persistFastSettingsResponseToDisk(req, userHandle, responseCache)
         return false;
     }
 
-    await writeFileAtomicAsync(getSettingsResponseBodyPath(req), responseCache.text);
+    const gzipBuffer = await ensureResponseCacheGzip(responseCache);
+    if (!Buffer.isBuffer(gzipBuffer)) {
+        return false;
+    }
+
+    if (settingsResponseCaches.get(userHandle)?.key !== responseCache.key) {
+        return false;
+    }
+
+    await writeFileAtomicAsync(getSettingsResponseGzipPath(req), gzipBuffer, undefined);
     await writeFileAtomicAsync(getSettingsResponseMetaPath(req), JSON.stringify({
         version: SETTINGS_RESPONSE_PERSIST_VERSION,
         savedAt: Date.now(),
         key: responseCache.key,
+        encoding: 'gzip',
         hasBody: true,
-        bodyFile: SETTINGS_RESPONSE_BODY_FILE,
+        bodyFile: SETTINGS_RESPONSE_GZIP_FILE,
     }));
+    // Best-effort cleanup of legacy uncompressed 56MB body file.
+    await fs.promises.unlink(getSettingsResponseBodyPath(req)).catch(() => {});
 
     return true;
 }
@@ -3177,25 +3592,42 @@ function sameSettingsInfo(left, right) {
 }
 
 function scheduleSettingsResponseWarmup(req, userHandle, reason = 'unknown') {
-    setTimeout(() => {
+    const existingTimer = settingsResponseWarmupTimers.get(userHandle);
+    if (existingTimer) {
+        clearTimeout(existingTimer);
+    }
+
+    const timer = setTimeout(() => {
+        settingsResponseWarmupTimers.delete(userHandle);
         void warmSettingsResponseCache(req, userHandle, reason)
             .catch((error) => {
                 console.warn(`[baibaoku] Failed to warm settings response cache after ${reason}:`, error.message);
             });
-    }, 0);
+    }, SETTINGS_RESPONSE_WARMUP_DEBOUNCE_MS);
+    timer.unref?.();
+    settingsResponseWarmupTimers.set(userHandle, timer);
 }
 
 async function warmSettingsResponseCache(req, userHandle) {
     const userCache = getSettingsUserCache(userHandle);
     const payloadOptions = getCurrentSettingsPayloadOptions(userCache);
 
-    if (payloadOptions.themeMode !== SETTINGS_THEME_MODE_FULL || !canUseCachedSettingsPayload(userCache, payloadOptions)) {
+    // Support warming BOTH full AND lazy theme modes (previously only warmed full mode,
+    // so lazy-theme users NEVER benefited from fast-save pre-warming!).
+    if (!canUseCachedSettingsPayload(userCache, payloadOptions)) {
         return false;
     }
 
     const cachedPayload = userCache.payload;
     const payloadBuiltAt = userCache.payloadBuiltAt;
     const settingsInfo = await readSettingsTextWithCache(req, userHandle);
+
+    if (
+        payloadOptions.themeMode === SETTINGS_THEME_MODE_LAZY
+        && getCurrentThemeNameFromSettingsText(settingsInfo.text) !== payloadOptions.currentThemeName
+    ) {
+        return false;
+    }
 
     if (!canUseCachedSettingsPayload(userCache, payloadOptions) || userCache.payload !== cachedPayload || userCache.payloadBuiltAt !== payloadBuiltAt) {
         return false;
@@ -3209,7 +3641,12 @@ async function warmSettingsResponseCache(req, userHandle) {
     }
 
     const key = getFastSettingsResponseKey(userHandle, settingsInfo, staticPayload);
+    if (settingsResponseCaches.get(userHandle)?.key === key) {
+        return true;
+    }
+
     const nextCache = buildFastSettingsResponseCache(key, settingsInfo, cachedPayload, staticPayload);
+    await ensureResponseCacheGzip(nextCache);
 
     if (
         !canUseCachedSettingsPayload(userCache, payloadOptions)
@@ -3384,6 +3821,7 @@ function makeEarlyBridgeScript(options = {}) {
     const apiPrefix = `/api/plugins/${PLUGIN_ID}`;
     const fastVersionPath = `${apiPrefix}/v1/fast-version`;
     const fastSettingsGetPath = `${apiPrefix}/v1/settings/fast-get`;
+    const fastWorldNamesPath = `${apiPrefix}/v1/worldinfo/names`;
     const fastSettingsSavePath = `${apiPrefix}/v1/settings/fast-save`;
     const fastThemeGetPath = `${apiPrefix}/v1/themes/get`;
     const fastCharacterListPath = `${apiPrefix}/v1/characters/fast-all`;
@@ -3406,6 +3844,7 @@ function makeEarlyBridgeScript(options = {}) {
   var VERSION = ${JSON.stringify(String(EARLY_BRIDGE_VERSION))};
   var FAST_VERSION = ${JSON.stringify(fastVersionPath)};
   var FAST_SETTINGS_GET = ${JSON.stringify(fastSettingsGetPath)};
+  var FAST_WORLD_NAMES = ${JSON.stringify(fastWorldNamesPath)};
   var FAST_SETTINGS_SAVE = ${JSON.stringify(fastSettingsSavePath)};
   var FAST_THEME_GET = ${JSON.stringify(fastThemeGetPath)};
   var FAST_CHARACTER_LIST = ${JSON.stringify(fastCharacterListPath)};
@@ -3439,13 +3878,15 @@ function makeEarlyBridgeScript(options = {}) {
   state.installedAt = Date.now();
   state.fastVersionPath = FAST_VERSION;
   state.fastGetPath = FAST_SETTINGS_GET;
+  state.fastWorldNamesPath = FAST_WORLD_NAMES;
   state.fastSavePath = FAST_SETTINGS_SAVE;
   state.fastThemeGetPath = FAST_THEME_GET;
   state.fastCharacterListPath = FAST_CHARACTER_LIST;
   state.fastRecentChatListPath = FAST_RECENT_CHAT_LIST;
   state.extensionManifestBundlePath = EXTENSION_MANIFEST_BUNDLE;
-  state.requests = state.requests || { version: 0, get: 0, save: 0, themeGet: 0, characters: 0, recentChats: 0, extensionBundle: 0, extensionManifest: 0, extensionManifestRefresh: 0, settingsPrefetch: 0, fallback: 0, errors: 0, frontendCache: 0, invalidations: 0, saveFrontendCache: 0 };
+  state.requests = state.requests || { version: 0, get: 0, worldNames: 0, save: 0, themeGet: 0, characters: 0, recentChats: 0, extensionBundle: 0, extensionManifest: 0, extensionManifestRefresh: 0, settingsPrefetch: 0, fallback: 0, errors: 0, frontendCache: 0, invalidations: 0, saveFrontendCache: 0 };
   if (typeof state.requests.version !== 'number') state.requests.version = 0;
+  if (typeof state.requests.worldNames !== 'number') state.requests.worldNames = 0;
   if (typeof state.requests.saveFrontendCache !== 'number') state.requests.saveFrontendCache = 0;
   if (typeof state.requests.themeGet !== 'number') state.requests.themeGet = 0;
   if (typeof state.requests.recentChats !== 'number') state.requests.recentChats = 0;
@@ -3457,6 +3898,7 @@ function makeEarlyBridgeScript(options = {}) {
   state.settingsGetCache = state.settingsGetCache || null;
   state.settingsGetPending = null;
   state.settingsGetCacheVersion = typeof state.settingsGetCacheVersion === 'number' ? state.settingsGetCacheVersion : 0;
+  state.lastWorldInfoMutationAt = typeof state.lastWorldInfoMutationAt === 'number' ? state.lastWorldInfoMutationAt : 0;
   state.settingsSaveCache = state.settingsSaveCache || null;
   state.settingsSavePending = null;
   state.settingsRequestHeaders = state.settingsRequestHeaders || null;
@@ -3910,6 +4352,8 @@ function makeEarlyBridgeScript(options = {}) {
   function shouldInvalidateSettingsGetCache(url, method) {
     if (!url || url.origin !== location.origin || method !== 'POST') return false;
     if (url.pathname === '/api/settings/save') return true;
+    // Read-only worldinfo endpoints (/get, /list) never change settings/get output!
+    if (url.pathname === '/api/worldinfo/get' || url.pathname === '/api/worldinfo/list') return false;
     return [
       '/api/worldinfo/',
       '/api/presets/',
@@ -3921,6 +4365,30 @@ function makeEarlyBridgeScript(options = {}) {
     });
   }
 
+  function isWorldInfoMutationUrl(url, method) {
+    if (!url || url.origin !== location.origin || method !== 'POST') return false;
+    return url.pathname === '/api/worldinfo/edit'
+      || url.pathname === '/api/worldinfo/delete'
+      || url.pathname === '/api/worldinfo/import';
+  }
+
+  function isWorldInfoListOnlySettingsGet(init) {
+    if (init && init.cache === 'no-cache') return false;
+    try {
+      var stack = String(new Error().stack || '');
+      if (/\\bupdateWorldInfoList\\b/.test(stack) || /\\/scripts\\/world-info\\.js\\b/.test(stack)) {
+        return true;
+      }
+    } catch (_) {}
+    // Fallback when intermediate async fetch wrappers (e.g. other extensions) truncate
+    // the synchronous call stack: a POST /api/settings/get firing within 2s after a
+    // worldinfo mutation (/edit, /delete, /import) is updateWorldInfoList().
+    if (state.lastWorldInfoMutationAt && (Date.now() - state.lastWorldInfoMutationAt) <= 2000) {
+      return true;
+    }
+    return false;
+  }
+
   function clearSettingsGetCache(reason) {
     if (state.settingsGetCache || state.settingsGetPending) {
       state.requests.invalidations += 1;
@@ -3928,7 +4396,11 @@ function makeEarlyBridgeScript(options = {}) {
     state.settingsGetCacheVersion += 1;
     state.settingsGetCache = null;
     state.settingsGetPending = null;
-    state.lazyThemesArray = null;
+    // Only clear lazyThemesArray when themes themselves may have changed;
+    // wiping it on /api/settings/save or /api/worldinfo/* broke ensureThemeLoaded()!
+    if (!reason || reason.indexOf('/api/themes/') !== -1 || reason === 'manual') {
+      state.lazyThemesArray = null;
+    }
     state.lastInvalidationReason = reason || 'unknown';
     state.lastInvalidatedAt = Date.now();
   }
@@ -4590,6 +5062,7 @@ function makeEarlyBridgeScript(options = {}) {
     var url = toUrl(input);
     var method = getMethod(input, init);
     var route = shouldIntercept(url, method);
+    var worldInfoListOnlyGet = Boolean(route && route.kind === 'get' && isWorldInfoListOnlySettingsGet(init));
 
     if (!await shouldUseFastRoute(route, input, init)) {
       var originalResponse = await rawFetch(input, init);
@@ -4604,6 +5077,9 @@ function makeEarlyBridgeScript(options = {}) {
       } catch (error) {
         state.requests.errors += 1;
         state.lastExtensionManifestRefreshError = error && error.message ? error.message : String(error);
+      }
+      if (originalResponse && originalResponse.ok && isWorldInfoMutationUrl(url, method)) {
+        state.lastWorldInfoMutationAt = Date.now();
       }
       if (originalResponse && originalResponse.ok && shouldInvalidateSettingsGetCache(url, method)) {
         clearSettingsGetCache('mutation:' + url.pathname);
@@ -4626,6 +5102,21 @@ function makeEarlyBridgeScript(options = {}) {
       state.requests[route.kind] += 1;
 
       if (route.kind === 'get') {
+        if (worldInfoListOnlyGet) {
+          state.lastWorldInfoMutationAt = 0;
+          try {
+            var worldNamesInit = await makeFastInit(input, init, 'POST');
+            rememberSettingsRequestHeaders(worldNamesInit.headers);
+            var worldNamesResponse = await rawFetch(FAST_WORLD_NAMES, worldNamesInit);
+            if (worldNamesResponse && worldNamesResponse.ok) {
+              state.requests.worldNames += 1;
+              return worldNamesResponse;
+            }
+          } catch (worldNamesError) {
+            state.requests.errors += 1;
+            state.lastWorldNamesError = worldNamesError && worldNamesError.message ? worldNamesError.message : String(worldNamesError);
+          }
+        }
         if (state.settingsGetCache) {
           state.requests.frontendCache += 1;
           return makeCachedSettingsGetResponse(state.settingsGetCache, 'hit');
@@ -4699,7 +5190,11 @@ function makeEarlyBridgeScript(options = {}) {
       if (response && response.ok) {
         if (route.kind === 'get') {
           var settingsGetCacheVersion = state.settingsGetCacheVersion;
-          state.settingsGetPending = cacheSettingsGetResponse(response, settingsGetCacheVersion)
+          // Capture response text once; even if settingsGetCacheVersion bumped mid-flight
+          // (e.g. from an unrelated saveSettingsDebounced), still return this fresh response
+          // instead of falling back to ST's uncached /api/settings/get and re-downloading 56MB!
+          var staleFallbackText = null;
+          state.settingsGetPending = cacheSettingsGetResponse(response.clone(), settingsGetCacheVersion)
             .catch(function (error) {
               state.requests.errors += 1;
               state.lastCacheError = error && error.message ? error.message : String(error);
@@ -4711,7 +5206,12 @@ function makeEarlyBridgeScript(options = {}) {
             });
           var settingsGetCache = await state.settingsGetPending;
           if (!settingsGetCache) {
-            return callOriginal(input, init);
+            staleFallbackText = await response.text();
+            return decorateSettingsGetResponse(new Response(staleFallbackText, {
+              status: response.status || 200,
+              statusText: response.statusText || 'OK',
+              headers: response.headers,
+            }), staleFallbackText);
           }
           return makeCachedSettingsGetResponse(settingsGetCache, 'miss');
         } else if (route.kind === 'characters') {
@@ -4829,10 +5329,23 @@ export function closeStEndpointCaches() {
     fastVersionPromise = null;
 
     for (const userCache of settingsUserCaches.values()) {
+        if (userCache.payloadPersistTimer) {
+            clearTimeout(userCache.payloadPersistTimer);
+            userCache.payloadPersistTimer = null;
+        }
         for (const watcher of userCache.payloadWatchers?.values() || []) {
             watcher.close();
         }
     }
+
+    for (const timer of settingsResponsePersistTimers.values()) {
+        clearTimeout(timer);
+    }
+    settingsResponsePersistTimers.clear();
+    for (const timer of settingsResponseWarmupTimers.values()) {
+        clearTimeout(timer);
+    }
+    settingsResponseWarmupTimers.clear();
 
     settingsUserCaches.clear();
     settingsUpdateLocks.clear();
@@ -5098,7 +5611,9 @@ export function registerStEndpoints(router, manager) {
                 setSafeHeader(res, 'X-Baibaoku-Save-Skipped', true);
             }
             res.json(result);
-            scheduleSettingsResponseWarmup(req, userHandle, result.skipped ? 'fast-save-skipped' : 'fast-save');
+            if (!result.skipped) {
+                scheduleSettingsResponseWarmup(req, userHandle, 'fast-save');
+            }
 
             // Trigger backup after responding; the backup task is throttled and non-blocking.
             if (!result.skipped) {
@@ -5143,6 +5658,42 @@ export function registerStEndpoints(router, manager) {
         } catch (error) {
             console.error('[baibaoku] Error in theme get endpoint:', error);
             res.status(500).json({ ok: false, error: true, message: error.message });
+        }
+    });
+
+    router.post('/v1/worldinfo/names', async (req, res) => {
+        const startedAt = Date.now();
+
+        try {
+            const userHandle = req.user?.profile?.handle;
+            if (!userHandle) {
+                return res.status(401).json({ error: true, message: 'Unauthorized' });
+            }
+
+            const worldNames = await readWorldNames(req.user.directories.worlds);
+            const userCache = getSettingsUserCache(userHandle);
+            userCache.lastPersistReq = { user: { directories: req.user.directories } };
+            if (userCache.payload && !sameStringArray(userCache.payload.world_names, worldNames)) {
+                userCache.payload = {
+                    ...userCache.payload,
+                    world_names: worldNames,
+                };
+                userCache.worldNamesDirty = false;
+                userCache.payloadBuiltAt = Date.now();
+                userCache.payloadCacheKey = computeSettingsPayloadCacheKey(userCache, userCache.payload);
+                settingsResponseCaches.delete(userHandle);
+                ensureSettingsPayloadPersisted(req, userHandle);
+                scheduleSettingsResponseWarmup(req, userHandle, 'worldinfo-names');
+            }
+
+            const elapsedMs = Date.now() - startedAt;
+            res.type('application/json; charset=utf-8');
+            res.set('Cache-Control', 'no-cache');
+            setSafeHeader(res, 'X-Baibaoku-Elapsed-Ms', elapsedMs);
+            res.json({ world_names: worldNames });
+        } catch (error) {
+            console.error('[baibaoku] Error in worldinfo names endpoint:', error);
+            res.status(500).json({ error: true, message: error.message });
         }
     });
 
@@ -5225,6 +5776,10 @@ export function registerStEndpoints(router, manager) {
 
             res.type('application/json; charset=utf-8');
             res.set('Cache-Control', 'no-cache');
+            if (response.encoding === 'gzip') {
+                res.set('Content-Encoding', 'gzip');
+                res.set('Vary', 'Accept-Encoding');
+            }
             setSafeHeader(res, 'X-Baibaoku-Elapsed-Ms', metrics.totalMs);
             setSafeHeader(res, 'X-Baibaoku-Settings-Cache', metrics.settingsCache);
             setSafeHeader(res, 'X-Baibaoku-Payload-Cache', metrics.payloadCache);

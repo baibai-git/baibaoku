@@ -13,8 +13,8 @@ const FUNCTION_ANCHOR = 'function getRegexedString(';
 const SCRIPT_LOOP_ANCHOR = '.forEach((script) => {';
 const SCRIPT_RUN_PATTERN = /^([ \t]*)finalString = runRegexScript\(script, finalString, \{ characterOverride \}\);/m;
 
-export function installRegexBridge() {
-    const enginePath = getRegexEnginePath();
+export function installRegexBridge(options = {}) {
+    const enginePath = getRegexEnginePath(options.root);
 
     try {
         const originalSource = fs.readFileSync(enginePath, 'utf8');
@@ -90,9 +90,8 @@ export function patchRegexEngineJs(source) {
     return cleanedSource.slice(0, insertAt) + bridgeBlock + cleanedSource.slice(insertAt);
 }
 
-function getRegexEnginePath() {
-    const pluginDir = path.dirname(fileURLToPath(import.meta.url));
-    const sillyTavernRoot = path.resolve(pluginDir, '..', '..', '..');
+function getRegexEnginePath(root = null) {
+    const sillyTavernRoot = root ? path.resolve(root) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
     return path.join(sillyTavernRoot, 'public', 'scripts', 'extensions', 'regex', 'engine.js');
 }

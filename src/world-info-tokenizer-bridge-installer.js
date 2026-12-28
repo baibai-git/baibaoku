@@ -10,8 +10,8 @@ const BRIDGE_BLOCK_PATTERN = new RegExp(
     'g',
 );
 
-export function installWorldInfoTokenizerBridge() {
-    const worldInfoPath = getWorldInfoPath();
+export function installWorldInfoTokenizerBridge(options = {}) {
+    const worldInfoPath = getWorldInfoPath(options.root);
 
     try {
         const originalSource = fs.readFileSync(worldInfoPath, 'utf8');
@@ -100,9 +100,8 @@ export function patchWorldInfoJs(source) {
         );
 }
 
-function getWorldInfoPath() {
-    const pluginDir = path.dirname(fileURLToPath(import.meta.url));
-    const sillyTavernRoot = path.resolve(pluginDir, '..', '..', '..');
+function getWorldInfoPath(root = null) {
+    const sillyTavernRoot = root ? path.resolve(root) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
     return path.join(sillyTavernRoot, 'public', 'scripts', 'world-info.js');
 }

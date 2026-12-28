@@ -11,8 +11,8 @@ const BRIDGE_BLOCK_PATTERN = new RegExp(
     'g',
 );
 
-export function installEarlyBridge() {
-    const indexPath = getIndexHtmlPath();
+export function installEarlyBridge(options = {}) {
+    const indexPath = getIndexHtmlPath(options.root);
 
     try {
         const originalHtml = fs.readFileSync(indexPath, 'utf8');
@@ -66,9 +66,8 @@ export function patchIndexHtml(html) {
         : cleanedHtml + newline + bridgeBlock;
 }
 
-function getIndexHtmlPath() {
-    const pluginDir = path.dirname(fileURLToPath(import.meta.url));
-    const sillyTavernRoot = path.resolve(pluginDir, '..', '..', '..');
+function getIndexHtmlPath(root = null) {
+    const sillyTavernRoot = root ? path.resolve(root) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
     return path.join(sillyTavernRoot, 'public', 'index.html');
 }

@@ -483,3 +483,269 @@ test('incremental section refresh updates only changed preset section, supports 
         fs.rmSync(tempConfigDir, { recursive: true, force: true });
     }
 });
+
+test('early bridge serves lazy cached settings responses, quick-reply fast path, and defers hidden prompt manager sortable', async () => {
+    const { root, directories } = createFakeUserFixture();
+    const { invoke } = createFakeRouter();
+
+    try {
+        const bridgeRes = await invoke('GET', '/v1/early/bridge.js', { directories });
+        assert.equal(bridgeRes.statusCode, 200);
+
+        const payloadObj = {
+            settings: JSON.stringify({
+                accountStorage: {
+                    recentChatsSettings: JSON.stringify({ maxDisplayed: 12, collapsedDisplayed: 3 }),
+                    pinnedChats: JSON.stringify({ k1: { avatar: 'alice.png', file_name: 'chat1.jsonl' } }),
+                },
+                power_user: { theme: 'PaperDay', auto_load_chat: false },
+                extension_settings: {
+                    disabledExtensions: ['third-party/disabled-ext'],
+                },
+            }),
+            themes: [{ name: 'PaperDay', main_text_color: '#111' }],
+            quickReplyPresets: [{ name: 'DefaultQR', version: 2, qrList: [] }],
+            world_names: ['Alpha'],
+        };
+
+        let fastGetCalls = 0;
+        let fastRecentCalls = 0;
+        let lastRecentBody = null;
+        const rawFetch = async (input, init) => {
+            const url = typeof input === 'string' ? input : input.url;
+            if (url === '/api/plugins/baibaoku/v1/settings/fast-get') {
+                fastGetCalls += 1;
+                return new Response(JSON.stringify(payloadObj), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+            if (url === '/api/plugins/baibaoku/v1/chats/fast-recent') {
+                fastRecentCalls += 1;
+                lastRecentBody = init && typeof init.body === 'string' ? init.body : '';
+                return new Response(JSON.stringify([{ file_name: 'chat1.jsonl', avatar: 'alice.png' }]), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+            if (url === '/api/plugins/baibaoku/v1/extensions/manifest-bundle') {
+                return new Response(JSON.stringify({
+                    extensions: [
+                        { type: 'system', name: 'quick-reply' },
+                        { type: 'global', name: 'third-party/disabled-ext' },
+                        { type: 'system', name: 'extras-ext' },
+                    ],
+                    manifests: {
+                        'quick-reply': { js: 'index.js?_bbk_v=1', css: 'style.css?_bbk_v=2', loading_order: 1 },
+                        'third-party/disabled-ext': { js: 'index.js?_bbk_v=3', loading_order: 2 },
+                        'extras-ext': { js: 'index.js?_bbk_v=4', requires: ['summarize'], loading_order: 3 },
+                    },
+                }), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+            });
+        };
+
+        // Fake DOM elements for #left-nav-panel (closedDrawer) + #completion_prompt_manager_list + <head>
+        const classSet = (initial) => {
+            const s = new Set(initial);
+            return {
+                contains: (c) => s.has(c),
+                add: (c) => s.add(c),
+                remove: (c) => s.delete(c),
+            };
+        };
+        const listEl = { id: 'completion_prompt_manager_list', classList: classSet([]), dataset: {} };
+        const panelEl = {
+            id: 'left-nav-panel',
+            classList: classSet(['closedDrawer']),
+            contains: (el) => el === listEl,
+        };
+        const headChildren = [];
+        const fakeHead = {
+            appendChild(node) {
+                if (node && Array.isArray(node.children)) {
+                    headChildren.push(...node.children);
+                } else {
+                    headChildren.push(node);
+                }
+                return node;
+            },
+        };
+        const fakeImportMapEl = {
+            textContent: JSON.stringify({
+                imports: {
+                    '/scripts/extensions/quick-reply/index.js': '/scripts/extensions/quick-reply/index.js?_bbk_v=1',
+                    '/scripts/extensions/quick-reply/src/QuickReply.js': '/scripts/extensions/quick-reply/src/QuickReply.js?_bbk_v=9',
+                },
+            }),
+        };
+        const observerCallbacks = [];
+        class FakeMutationObserver {
+            constructor(cb) { this.cb = cb; }
+            observe() { observerCallbacks.push(this.cb); }
+            disconnect() {}
+        }
+
+        const origSortableCalls = [];
+        const fakeJQuery = (selector) => {
+            const el = selector === listEl || selector === '#completion_prompt_manager_list' ? listEl : null;
+            const obj = el ? { 0: el, length: 1 } : { length: 0 };
+            Object.setPrototypeOf(obj, fakeJQuery.fn);
+            return obj;
+        };
+        fakeJQuery.fn = {
+            sortable(arg0) {
+                origSortableCalls.push({ el: this[0], arg0 });
+                return arg0 === 'toArray' ? ['p1', 'p2'] : this;
+            },
+        };
+
+        const sandbox = {
+            window: null,
+            location: { origin: 'http://localhost:8000', href: 'http://localhost:8000/', hostname: 'localhost' },
+            document: {
+                documentElement: {},
+                head: fakeHead,
+                createElement: (tag) => ({ tagName: tag.toUpperCase(), id: '', rel: '', as: '', href: '', textContent: '' }),
+                createDocumentFragment: () => ({ children: [], appendChild(c) { this.children.push(c); return c; } }),
+                querySelector: (sel) => (sel === 'script[type="importmap"]' ? fakeImportMapEl : null),
+                getElementById: (id) => {
+                    if (id === 'left-nav-panel') return panelEl;
+                    if (id === 'completion_prompt_manager_list') return listEl;
+                    return headChildren.find((n) => n.id === id) || null;
+                },
+                addEventListener() {},
+            },
+            localStorage: { getItem() { return null; }, setItem() {} },
+            Headers,
+            Request,
+            Response,
+            URL,
+            MutationObserver: FakeMutationObserver,
+            fetch: rawFetch,
+            jQuery: fakeJQuery,
+            $: fakeJQuery,
+            setTimeout,
+            clearTimeout,
+            Date,
+            Error,
+            Promise,
+            console,
+        };
+        sandbox.window = sandbox;
+        sandbox.globalThis = sandbox;
+
+        vm.runInNewContext(bridgeRes.rawBody, sandbox, { filename: 'bridge-perf.js' });
+        const bridgeState = sandbox.__baibaokuEarlyBridge;
+        assert.equal(bridgeState.installed, true);
+
+        // 0. Instant #loader hide CSS injected immediately into <head>
+        const loaderStyle = headChildren.find((n) => n.id === 'baibaoku-fast-loader-style');
+        assert.ok(loaderStyle, 'fast loader <style> must be injected into document.head');
+        assert.match(loaderStyle.textContent, /transition-duration:0s !important/);
+
+        // Pre-populate manifest bundle cache (as handleCsrfTokenResponse does in real startup)
+        await sandbox.fetch('/api/extensions/discover');
+
+        // 1. Lazy cached settings response supports .json(), .text(), and .clone().json(),
+        //    and triggers parallel extension preload + recent chats prefetch
+        const res1 = await sandbox.fetch('/api/settings/get', {
+            method: 'POST',
+            cache: 'no-cache',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': 'tok' },
+            body: '{}',
+        });
+        const clonedData = await res1.clone().json();
+        const rawText = await res1.text();
+        const mainData = await res1.json();
+        assert.equal(fastGetCalls, 1);
+        assert.equal(bridgeState.lazyThemeCurrentName, 'PaperDay');
+        assert.equal(clonedData.world_names[0], 'Alpha');
+        assert.equal(mainData.quickReplyPresets[0].name, 'DefaultQR');
+        assert.equal(JSON.parse(rawText).world_names[0], 'Alpha');
+
+        // 1b. Recent chats prefetch was issued with matching { max, pinned } and consumed on /api/chats/recent
+        assert.equal(fastRecentCalls, 1);
+        assert.equal(bridgeState.requests.recentChatsPrefetch, 1);
+        const recentResp = await sandbox.fetch('/api/chats/recent', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': 'tok' },
+            body: lastRecentBody,
+            cache: 'no-cache',
+        });
+        const recentList = await recentResp.json();
+        assert.equal(recentList[0].file_name, 'chat1.jsonl');
+        assert.equal(fastRecentCalls, 1, 'matching /api/chats/recent must consume prefetched response without a second network call');
+        assert.equal(bridgeState.requests.recentChatsPrefetchHit, 1);
+
+        // 1c. ST 1.14.0 format {"max":15} (without pinned field) also hits normalized prefetch key
+        bridgeState.recentChatsPrefetch = {
+            body: JSON.stringify({ max: 15, pinned: [] }),
+            key: JSON.stringify({ max: 15, pinned: [], metadata: false }),
+            promise: Promise.resolve(new Response(JSON.stringify([{ file_name: 'legacy114.jsonl' }]), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+            })),
+            createdAt: Date.now(),
+        };
+        const legacyRecentResp = await sandbox.fetch('/api/chats/recent', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': 'tok' },
+            body: JSON.stringify({ max: 15 }),
+        });
+        const legacyRecentList = await legacyRecentResp.json();
+        assert.equal(legacyRecentList[0].file_name, 'legacy114.jsonl');
+        assert.equal(fastRecentCalls, 1, 'ST 1.14.0 {"max":15} must hit normalized prefetch cache');
+        assert.equal(bridgeState.requests.recentChatsPrefetchHit, 2);
+
+        // 2. quick-reply/index.js calling /api/settings/get hits fast quickReplyPresets path
+        //    even through 15 nested extension fetch wrappers (beyond Chrome's default 10-frame limit)
+        for (let depth = 0; depth < 15; depth += 1) {
+            const prev = sandbox.fetch;
+            sandbox.fetch = function extWrapper(input, init) {
+                return prev(input, init);
+            };
+        }
+        const qrScript = new vm.Script(`
+            async function loadSets() {
+                const res = await fetch('/api/settings/get', { method: 'POST', body: '{}' });
+                return { hdr: res.headers.get('x-baibaoku-frontend-cache'), data: await res.json() };
+            }
+            loadSets();
+        `, { filename: 'http://localhost:8000/scripts/extensions/quick-reply/index.js' });
+        const qrOut = await qrScript.runInNewContext(sandbox);
+        assert.equal(qrOut.hdr, 'quick-reply-hit');
+        assert.equal(qrOut.data.quickReplyPresets[0].name, 'DefaultQR');
+        assert.equal(bridgeState.requests.quickReplyPresets, 1);
+
+        // 3. Deferred jQuery UI .sortable() while #left-nav-panel has closedDrawer
+        fakeJQuery(listEl).sortable({ delay: 30, items: '.prompt' });
+        assert.equal(origSortableCalls.length, 0, 'sortable init must be deferred while left-nav-panel is closed');
+        assert.equal(bridgeState.requests.deferredSortable, 1);
+
+        // Opening #left-nav-panel flushes the deferred sortable init once
+        panelEl.classList.remove('closedDrawer');
+        for (const cb of observerCallbacks) cb();
+        assert.equal(origSortableCalls.length, 1, 'sortable init must flush when left-nav-panel opens');
+        assert.equal(origSortableCalls[0].arg0.delay, 30);
+
+        // If custom drag takes over while drawer is closed, flushing skips stock sortable
+        panelEl.classList.add('closedDrawer');
+        fakeJQuery(listEl).sortable({ delay: 45 });
+        assert.equal(origSortableCalls.length, 1);
+        listEl.classList.add('bai-bai-preset-drag-ready');
+        panelEl.classList.remove('closedDrawer');
+        for (const cb of observerCallbacks) cb();
+        assert.equal(origSortableCalls.length, 1, 'must NOT init stock sortable if custom preset drag already owns the list');
+    } finally {
+        closeStEndpointCaches();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+

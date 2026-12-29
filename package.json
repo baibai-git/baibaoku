@@ -12,6 +12,7 @@
     "test:extension-manager": "node --test scripts/test-extension-manager.mjs",
     "test:self-update": "node --test scripts/test-self-update.mjs",
     "test:settings-cache": "node --test scripts/test-settings-cache.mjs",
+    "test:static-assets": "node --test scripts/test-static-assets.mjs",
     "test:st-updater": "node --test scripts/test-st-updater.mjs"
   },
   "engines": {

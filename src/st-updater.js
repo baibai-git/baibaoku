@@ -11,6 +11,7 @@ import { installOpenAITokenizerBridge } from './openai-tokenizer-bridge-installe
 import { installRegexBridge } from './regex-bridge-installer.js';
 import { installThemeBridge } from './theme-bridge-installer.js';
 import { installWorldInfoTokenizerBridge } from './world-info-tokenizer-bridge-installer.js';
+import { invalidateStaticAssetsCache } from './static-assets.js';
 import { DEFAULT_DOMAIN_MIRRORS, loadConfig } from './extension-manager/config.js';
 import { ExtensionOpError } from './extension-manager/errors.js';
 import { resolveGitBackend, runGit } from './extension-manager/git-runner.js';
@@ -957,6 +958,7 @@ async function performSillyTavernUpdate({ root, env, job, confirmResetOthers, sk
     } finally {
         job.update({ stage: 'patch', message: '正在重新应用柏宝库补丁' });
         patchesRestored = installAllCorePatches(root);
+        invalidateStaticAssetsCache();
     }
 
     if (!appliedOk) {

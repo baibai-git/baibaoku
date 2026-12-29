@@ -21,6 +21,12 @@ import {
     closeSaveGenerateJobs,
     registerSaveGenerateEndpoints,
 } from './save-generate.js';
+import {
+    applyExtensionManifestVersionTokens,
+    invalidateUserStaticAssetsHtmlCache,
+    registerStaticAssetsEndpoints,
+    setUserStaticAssetsEnabled,
+} from './static-assets.js';
 import { setSafeHeader } from './header-utils.js';
 
 const FAST_CHARACTER_CACHE_DATABASE = 'baibaoku.internal';
@@ -40,6 +46,7 @@ const DEFAULT_TOKENIZER_BULK_COUNT_ENABLED = true;
 const DEFAULT_EXTENSION_MANIFEST_BUNDLE_ENABLED = true;
 const DEFAULT_VERSION_ACCELERATION_ENABLED = true;
 const DEFAULT_CHAT_KEYBOARD_SCAN_REDUCTION_ENABLED = true;
+const DEFAULT_STATIC_ASSETS_ACCELERATION_ENABLED = true;
 const SETTINGS_AUTOSAVE_INTERVAL = 10 * 60 * 1000;
 const FAST_RECENT_CHAT_READ_BUFFER_SIZE = 1024 * 1024;
 const FAST_SEARCH_FILE_CONCURRENCY = 4;
@@ -3698,6 +3705,7 @@ async function getSettingsFastConfig(req, manager) {
         extensionManifestBundleEnabled: value.extensionManifestBundleEnabled !== false,
         versionAccelerationEnabled: value.versionAccelerationEnabled !== false,
         chatKeyboardScanReductionEnabled: value.chatKeyboardScanReductionEnabled !== false,
+        staticAssetsAccelerationEnabled: value.staticAssetsAccelerationEnabled !== false,
     };
 }
 
@@ -3736,6 +3744,9 @@ async function setSettingsFastConfig(req, manager) {
         chatKeyboardScanReductionEnabled: req.body?.chatKeyboardScanReductionEnabled === undefined
             ? current.chatKeyboardScanReductionEnabled !== false
             : req.body.chatKeyboardScanReductionEnabled !== false,
+        staticAssetsAccelerationEnabled: req.body?.staticAssetsAccelerationEnabled === undefined
+            ? current.staticAssetsAccelerationEnabled !== false
+            : req.body.staticAssetsAccelerationEnabled !== false,
     };
 
     await manager.set(
@@ -3747,10 +3758,14 @@ async function setSettingsFastConfig(req, manager) {
         { type: 'json' },
     );
 
+    const userHandle = req?.user?.profile?.handle;
+    setUserStaticAssetsEnabled(userHandle, next.staticAssetsAccelerationEnabled);
+    invalidateUserStaticAssetsHtmlCache(userHandle);
+
     return next;
 }
 
-async function getSettingsFastConfigSafe(req, manager) {
+export async function getSettingsFastConfigSafe(req, manager) {
     try {
         return await getSettingsFastConfig(req, manager);
     } catch (error) {
@@ -3765,6 +3780,7 @@ async function getSettingsFastConfigSafe(req, manager) {
             extensionManifestBundleEnabled: DEFAULT_EXTENSION_MANIFEST_BUNDLE_ENABLED,
             versionAccelerationEnabled: DEFAULT_VERSION_ACCELERATION_ENABLED,
             chatKeyboardScanReductionEnabled: DEFAULT_CHAT_KEYBOARD_SCAN_REDUCTION_ENABLED,
+            staticAssetsAccelerationEnabled: DEFAULT_STATIC_ASSETS_ACCELERATION_ENABLED,
         };
     }
 }
@@ -3817,6 +3833,40 @@ function warmFastVersionCache() {
     });
 }
 
+const earlyBridgeScriptCache = new Map();
+
+export function getEarlyBridgeScriptAndHash(options = {}) {
+    const normalized = {
+        settingsAccelerationEnabled: options.settingsAccelerationEnabled !== false,
+        lazyThemeLoadingEnabled: (options.settingsAccelerationEnabled !== false) && options.lazyThemeLoadingEnabled !== false,
+        characterListAccelerationEnabled: options.characterListAccelerationEnabled !== false,
+        recentChatListAccelerationEnabled: options.recentChatListAccelerationEnabled !== false,
+        tokenizerBulkCountEnabled: options.tokenizerBulkCountEnabled !== false,
+        extensionManifestBundleEnabled: options.extensionManifestBundleEnabled !== false,
+        versionAccelerationEnabled: options.versionAccelerationEnabled !== false,
+        chatKeyboardScanReductionEnabled: options.chatKeyboardScanReductionEnabled !== false,
+        staticAssetsAccelerationEnabled: options.staticAssetsAccelerationEnabled !== false,
+    };
+    const key = JSON.stringify(normalized);
+    const cached = earlyBridgeScriptCache.get(key);
+    if (cached) {
+        return cached;
+    }
+    const script = makeEarlyBridgeScript(normalized);
+    const hash = crypto.createHash('sha256').update(script).digest('hex').slice(0, 12);
+    const entry = { script, hash };
+    earlyBridgeScriptCache.set(key, entry);
+    if (earlyBridgeScriptCache.size > 64) {
+        const oldestKey = earlyBridgeScriptCache.keys().next().value;
+        earlyBridgeScriptCache.delete(oldestKey);
+    }
+    return entry;
+}
+
+export function getEarlyBridgeVersionHash(options = {}) {
+    return getEarlyBridgeScriptAndHash(options).hash;
+}
+
 function makeEarlyBridgeScript(options = {}) {
     const apiPrefix = `/api/plugins/${PLUGIN_ID}`;
     const fastVersionPath = `${apiPrefix}/v1/fast-version`;
@@ -3835,6 +3885,7 @@ function makeEarlyBridgeScript(options = {}) {
     const extensionManifestBundleEnabled = options.extensionManifestBundleEnabled !== false;
     const versionAccelerationEnabled = options.versionAccelerationEnabled !== false;
     const chatKeyboardScanReductionEnabled = options.chatKeyboardScanReductionEnabled !== false;
+    const staticAssetsAccelerationEnabled = options.staticAssetsAccelerationEnabled !== false;
 
     return `/* baibaoku early bridge v${EARLY_BRIDGE_VERSION} */
 (function () {
@@ -3859,6 +3910,7 @@ function makeEarlyBridgeScript(options = {}) {
   var EXTENSION_MANIFEST_BUNDLE_ENABLED = ${JSON.stringify(extensionManifestBundleEnabled)};
   var VERSION_ACCELERATION_ENABLED = ${JSON.stringify(versionAccelerationEnabled)};
   var CHAT_KEYBOARD_SCAN_REDUCTION_ENABLED = ${JSON.stringify(chatKeyboardScanReductionEnabled)};
+  var STATIC_ASSETS_ACCELERATION_ENABLED = ${JSON.stringify(staticAssetsAccelerationEnabled)};
 
   if (window[FLAG] && window[FLAG].installed) {
     return;
@@ -3884,16 +3936,23 @@ function makeEarlyBridgeScript(options = {}) {
   state.fastCharacterListPath = FAST_CHARACTER_LIST;
   state.fastRecentChatListPath = FAST_RECENT_CHAT_LIST;
   state.extensionManifestBundlePath = EXTENSION_MANIFEST_BUNDLE;
-  state.requests = state.requests || { version: 0, get: 0, worldNames: 0, save: 0, themeGet: 0, characters: 0, recentChats: 0, extensionBundle: 0, extensionManifest: 0, extensionManifestRefresh: 0, settingsPrefetch: 0, fallback: 0, errors: 0, frontendCache: 0, invalidations: 0, saveFrontendCache: 0 };
+  state.requests = state.requests || { version: 0, get: 0, worldNames: 0, quickReplyPresets: 0, save: 0, themeGet: 0, characters: 0, recentChats: 0, recentChatsPrefetch: 0, recentChatsPrefetchHit: 0, extensionBundle: 0, extensionManifest: 0, extensionManifestRefresh: 0, settingsPrefetch: 0, templateBundle: 0, templateHit: 0, localeVersioned: 0, deferredSortable: 0, fallback: 0, errors: 0, frontendCache: 0, invalidations: 0, saveFrontendCache: 0 };
   if (typeof state.requests.version !== 'number') state.requests.version = 0;
   if (typeof state.requests.worldNames !== 'number') state.requests.worldNames = 0;
+  if (typeof state.requests.quickReplyPresets !== 'number') state.requests.quickReplyPresets = 0;
   if (typeof state.requests.saveFrontendCache !== 'number') state.requests.saveFrontendCache = 0;
   if (typeof state.requests.themeGet !== 'number') state.requests.themeGet = 0;
   if (typeof state.requests.recentChats !== 'number') state.requests.recentChats = 0;
+  if (typeof state.requests.recentChatsPrefetch !== 'number') state.requests.recentChatsPrefetch = 0;
+  if (typeof state.requests.recentChatsPrefetchHit !== 'number') state.requests.recentChatsPrefetchHit = 0;
   if (typeof state.requests.extensionBundle !== 'number') state.requests.extensionBundle = 0;
   if (typeof state.requests.extensionManifest !== 'number') state.requests.extensionManifest = 0;
   if (typeof state.requests.extensionManifestRefresh !== 'number') state.requests.extensionManifestRefresh = 0;
   if (typeof state.requests.settingsPrefetch !== 'number') state.requests.settingsPrefetch = 0;
+  if (typeof state.requests.templateBundle !== 'number') state.requests.templateBundle = 0;
+  if (typeof state.requests.templateHit !== 'number') state.requests.templateHit = 0;
+  if (typeof state.requests.localeVersioned !== 'number') state.requests.localeVersioned = 0;
+  if (typeof state.requests.deferredSortable !== 'number') state.requests.deferredSortable = 0;
   state.rawFetch = rawFetch;
   state.settingsGetCache = state.settingsGetCache || null;
   state.settingsGetPending = null;
@@ -3902,6 +3961,8 @@ function makeEarlyBridgeScript(options = {}) {
   state.settingsSaveCache = state.settingsSaveCache || null;
   state.settingsSavePending = null;
   state.settingsRequestHeaders = state.settingsRequestHeaders || null;
+  state.recentChatsPrefetch = null;
+  state.recentChatsPrefetchStarted = false;
   state.lazyThemesArray = state.lazyThemesArray || null;
   if (!state.lazyThemeFetchPending || typeof state.lazyThemeFetchPending !== 'object') {
     state.lazyThemeFetchPending = Object.create(null);
@@ -4242,6 +4303,401 @@ function makeEarlyBridgeScript(options = {}) {
   state.setVersionAccelerationEnabled = writeVersionAccelerationEnabled;
   state.versionAccelerationEnabled = VERSION_ACCELERATION_ENABLED;
 
+  function writeStaticAssetsAccelerationEnabled(enabled) {
+    state.staticAssetsAccelerationEnabled = Boolean(enabled);
+    return state.staticAssetsAccelerationEnabled;
+  }
+
+  state.isStaticAssetsAccelerationEnabled = function () {
+    return state.staticAssetsAccelerationEnabled !== false;
+  };
+  state.setStaticAssetsAccelerationEnabled = writeStaticAssetsAccelerationEnabled;
+  state.staticAssetsAccelerationEnabled = STATIC_ASSETS_ACCELERATION_ENABLED;
+
+  var staticAssetsCfg = window.__baibaokuStaticAssets && typeof window.__baibaokuStaticAssets === 'object'
+    ? window.__baibaokuStaticAssets
+    : null;
+  var staticTemplatePathSet = Object.create(null);
+  if (staticAssetsCfg && Array.isArray(staticAssetsCfg.templatePaths)) {
+    for (var stIdx = 0; stIdx < staticAssetsCfg.templatePaths.length; stIdx += 1) {
+      staticTemplatePathSet[staticAssetsCfg.templatePaths[stIdx]] = true;
+    }
+  }
+  var staticLocaleTokens = (staticAssetsCfg && staticAssetsCfg.locales && typeof staticAssetsCfg.locales === 'object')
+    ? staticAssetsCfg.locales
+    : null;
+  state.templateBundleMap = state.templateBundleMap || null;
+  state.templateBundlePending = null;
+
+  function isBundledTemplatePath(pathname) {
+    return Boolean(pathname && staticTemplatePathSet[pathname]);
+  }
+
+  function fetchStaticTemplateBundle() {
+    if (state.templateBundleMap) {
+      return Promise.resolve(state.templateBundleMap);
+    }
+    if (state.templateBundlePending) {
+      return state.templateBundlePending;
+    }
+    if (!staticAssetsCfg || !staticAssetsCfg.templateBundleUrl) {
+      return Promise.resolve(null);
+    }
+    state.requests.templateBundle += 1;
+    state.templateBundlePending = rawFetch(staticAssetsCfg.templateBundleUrl, {
+      method: 'GET',
+      credentials: 'same-origin',
+    }).then(function (response) {
+      if (!response || !response.ok) {
+        return null;
+      }
+      return response.json();
+    }).then(function (payload) {
+      if (payload && payload.templates && typeof payload.templates === 'object') {
+        state.templateBundleMap = payload.templates;
+        return state.templateBundleMap;
+      }
+      return null;
+    }).catch(function () {
+      return null;
+    }).finally(function () {
+      state.templateBundlePending = null;
+    });
+    return state.templateBundlePending;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 隐藏预设列表延迟初始化 jQuery UI .sortable()
+  //
+  // 启动加载阶段左侧 AI 响应配置抽屉 (#left-nav-panel) 处于关闭状态 (closedDrawer)，
+  // 但 PromptManager.render() 会立即对几百条提示词调用 jQuery UI .sortable()，
+  // 单次 compareDocumentPosition 可阻塞主线程 800ms+。
+  // 仅当 #completion_prompt_manager_list 所在的左侧抽屉明确关闭时延迟本次初始化，
+  // 在抽屉打开或外部查询 sortable('toArray'|'instance'|...) 时立即透明补回，零行为改变。
+  // ---------------------------------------------------------------------------
+  (function installDeferredPromptSortableHook() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      return;
+    }
+
+    function isHiddenPromptManagerList(el) {
+      if (!el || el.id !== 'completion_prompt_manager_list') {
+        return false;
+      }
+      var panel = document.getElementById('left-nav-panel');
+      if (!panel || !panel.contains(el)) {
+        return false;
+      }
+      return panel.classList.contains('closedDrawer');
+    }
+
+    function installOnJQuery($) {
+      if (!$ || !$.fn || typeof $.fn.sortable !== 'function' || $.fn.sortable.__baibaokuDeferred) {
+        return false;
+      }
+      var origSortable = $.fn.sortable;
+      var pendingOptions = null;
+      var panelObserver = null;
+      var panelListenerBound = false;
+
+      function flushPendingSortable(targetEl) {
+        if (!pendingOptions) {
+          return false;
+        }
+        var el = targetEl || document.getElementById('completion_prompt_manager_list');
+        if (!el) {
+          return false;
+        }
+        // If another extension (e.g. baibai-toolkit custom/Vue drag) already took over the list,
+        // skip initializing stock jQuery UI sortable so it never fights custom drag.
+        if (el.classList.contains('bai-bai-preset-drag-ready') || el.dataset && el.dataset.baiBaiPresetVueList === '1') {
+          pendingOptions = null;
+          return false;
+        }
+        var opts = pendingOptions;
+        pendingOptions = null;
+        try {
+          origSortable.call($(el), opts);
+        } catch (_) {}
+        return true;
+      }
+
+      function watchLeftPanelOpen() {
+        var panel = document.getElementById('left-nav-panel');
+        if (panel && !panelObserver && typeof MutationObserver === 'function') {
+          try {
+            panelObserver = new MutationObserver(function () {
+              if (!panel.classList.contains('closedDrawer')) {
+                flushPendingSortable();
+              }
+            });
+            panelObserver.observe(panel, { attributes: true, attributeFilter: ['class'] });
+          } catch (_) {}
+        }
+        if (!panelListenerBound && typeof document.addEventListener === 'function') {
+          panelListenerBound = true;
+          document.addEventListener('click', function (ev) {
+            var t = ev && ev.target;
+            if (!t || typeof t.closest !== 'function') return;
+            if (t.closest('#leftNavDrawerIcon, #ai-config-button')) {
+              setTimeout(function () { flushPendingSortable(); }, 0);
+            }
+          }, true);
+        }
+      }
+
+      var wrappedSortable = function baibaokuDeferredSortable(arg0) {
+        if (
+          this && this.length === 1 && this[0] && this[0].id === 'completion_prompt_manager_list'
+        ) {
+          // Option object initialization while drawer is closed: defer until drawer opens.
+          if (arg0 && typeof arg0 === 'object' && isHiddenPromptManagerList(this[0])) {
+            pendingOptions = arg0;
+            state.requests.deferredSortable += 1;
+            watchLeftPanelOpen();
+            return this;
+          }
+          // Method call (e.g. 'destroy', 'toArray', 'option', 'instance'):
+          if (typeof arg0 === 'string') {
+            if (arg0 === 'destroy') {
+              pendingOptions = null;
+            } else if (pendingOptions && arg0 !== 'instance') {
+              flushPendingSortable(this[0]);
+            }
+          }
+        }
+        return origSortable.apply(this, arguments);
+      };
+
+      wrappedSortable.__baibaokuDeferred = true;
+      wrappedSortable.__baibaokuOriginalSortable = origSortable;
+      $.fn.sortable = wrappedSortable;
+      state.flushDeferredPromptSortable = flushPendingSortable;
+      return true;
+    }
+
+    if (installOnJQuery(window.jQuery || window.$)) {
+      return;
+    }
+
+    var tryInstall = function () {
+      return installOnJQuery(window.jQuery || window.$);
+    };
+
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('DOMContentLoaded', tryInstall, { once: true });
+    }
+
+    // Also observe <script> execution via polling-free hook on window.jQuery assignment
+    // when jQuery hasn't loaded yet (early/bridge.js runs in <head> before libs.js in <body>).
+    try {
+      var jQueryVal = window.jQuery;
+      Object.defineProperty(window, 'jQuery', {
+        configurable: true,
+        enumerable: true,
+        get: function () { return jQueryVal; },
+        set: function (val) {
+          jQueryVal = val;
+          if (val && val.fn) {
+            if (typeof val.fn.sortable === 'function') {
+              installOnJQuery(val);
+            } else {
+              // jquery-ui.min.js attaches $.fn.sortable right after jQuery defines $.fn.
+              var sortableVal = val.fn.sortable;
+              try {
+                Object.defineProperty(val.fn, 'sortable', {
+                  configurable: true,
+                  enumerable: true,
+                  get: function () { return sortableVal; },
+                  set: function (fn) {
+                    sortableVal = fn;
+                    if (typeof fn === 'function' && !fn.__baibaokuDeferred) {
+                      delete val.fn.sortable;
+                      val.fn.sortable = fn;
+                      installOnJQuery(val);
+                    }
+                  },
+                });
+              } catch (_) {}
+            }
+          }
+        },
+      });
+    } catch (_) {}
+  })();
+
+  // Remove #loader's 500ms full-screen blur fade-out stall so action-loader.js sees 0s transition
+  // and dismisses the overlay immediately once APP_INITIALIZED finishes.
+  (function installFastLoaderStyle() {
+    if (!STATIC_ASSETS_ACCELERATION_ENABLED || state.staticAssetsAccelerationEnabled === false) return;
+    if (typeof document === 'undefined') return;
+    var inject = function () {
+      if (!document.head || document.getElementById('baibaoku-fast-loader-style')) return;
+      var style = document.createElement('style');
+      style.id = 'baibaoku-fast-loader-style';
+      style.textContent = '#loader,#loader.splash-screen,#load-spinner{transition-duration:0s !important;filter:none !important;}';
+      document.head.appendChild(style);
+    };
+    if (document.head) {
+      inject();
+    } else if (typeof document.addEventListener === 'function') {
+      document.addEventListener('DOMContentLoaded', inject, { once: true });
+    }
+  })();
+
+  // Eagerly prefetch the immutable templates.json bundle (0-network disk-cache hit on warm loads).
+  if (STATIC_ASSETS_ACCELERATION_ENABLED && staticAssetsCfg && staticAssetsCfg.enabled && staticAssetsCfg.templateBundleUrl) {
+    void fetchStaticTemplateBundle();
+  }
+
+  // Intercept static HTML template XHRs (used by scripts/templates.js & jQuery $.get)
+  // while preserving full sync/async semantics and transparent native fallback.
+  (function installTemplateXhrHook() {
+    if (!staticAssetsCfg || !staticAssetsCfg.enabled || !staticAssetsCfg.templateBundleUrl) {
+      return;
+    }
+    var XHR = window.XMLHttpRequest;
+    if (!XHR || !XHR.prototype || XHR.prototype.__baibaokuTplPatched) {
+      return;
+    }
+    var origOpen = XHR.prototype.open;
+    var origSend = XHR.prototype.send;
+    var origSetRequestHeader = XHR.prototype.setRequestHeader;
+    var origAbort = XHR.prototype.abort;
+
+    function defineReadonlyProp(target, prop, value) {
+      try {
+        Object.defineProperty(target, prop, {
+          configurable: true,
+          enumerable: true,
+          value: value,
+        });
+      } catch (_) {}
+    }
+
+    function applyFulfilledTemplate(xhr, html, responseUrl) {
+      defineReadonlyProp(xhr, 'readyState', 4);
+      defineReadonlyProp(xhr, 'status', 200);
+      defineReadonlyProp(xhr, 'statusText', 'OK');
+      defineReadonlyProp(xhr, 'responseText', html);
+      defineReadonlyProp(xhr, 'response', html);
+      defineReadonlyProp(xhr, 'responseURL', responseUrl);
+      xhr.getResponseHeader = function (headerName) {
+        if (String(headerName || '').toLowerCase() === 'content-type') {
+          return 'text/html; charset=utf-8';
+        }
+        return null;
+      };
+      xhr.getAllResponseHeaders = function () {
+        return 'content-type: text/html; charset=utf-8\\r\\n';
+      };
+    }
+
+    XHR.prototype.open = function baibaokuTplOpen(method, url, async, user, password) {
+      this.__bbkTpl = null;
+      if (state.staticAssetsAccelerationEnabled !== false && String(method || 'GET').toUpperCase() === 'GET') {
+        var parsed = toUrl(url);
+        if (parsed && parsed.origin === location.origin && !parsed.search && isBundledTemplatePath(parsed.pathname)) {
+          this.__bbkTpl = {
+            method: method,
+            url: url,
+            async: async !== false,
+            user: user,
+            password: password,
+            pathname: parsed.pathname,
+            href: parsed.href,
+            headers: [],
+            aborted: false,
+            nativeOpened: false,
+          };
+          // For sync XHR when bundle is not yet ready in memory, open natively right away.
+          if (async === false && !state.templateBundleMap) {
+            this.__bbkTpl.nativeOpened = true;
+            return origOpen.apply(this, arguments);
+          }
+          return;
+        }
+      }
+      return origOpen.apply(this, arguments);
+    };
+
+    XHR.prototype.setRequestHeader = function baibaokuTplSetHeader(name, value) {
+      if (this.__bbkTpl && !this.__bbkTpl.nativeOpened) {
+        this.__bbkTpl.headers.push([name, value]);
+        return;
+      }
+      return origSetRequestHeader.apply(this, arguments);
+    };
+
+    XHR.prototype.abort = function baibaokuTplAbort() {
+      if (this.__bbkTpl && !this.__bbkTpl.nativeOpened) {
+        this.__bbkTpl.aborted = true;
+        return;
+      }
+      return origAbort.apply(this, arguments);
+    };
+
+    XHR.prototype.send = function baibaokuTplSend(body) {
+      var meta = this.__bbkTpl;
+      if (!meta || meta.nativeOpened) {
+        return origSend.apply(this, arguments);
+      }
+
+      var self = this;
+      var fallbackNative = function () {
+        if (meta.aborted) return;
+        meta.nativeOpened = true;
+        if (meta.user !== undefined) {
+          origOpen.call(self, meta.method, meta.url, meta.async, meta.user, meta.password);
+        } else {
+          origOpen.call(self, meta.method, meta.url, meta.async);
+        }
+        for (var i = 0; i < meta.headers.length; i += 1) {
+          try {
+            origSetRequestHeader.call(self, meta.headers[i][0], meta.headers[i][1]);
+          } catch (_) {}
+        }
+        origSend.call(self, body);
+      };
+
+      if (self.responseType && self.responseType !== 'text') {
+        return fallbackNative();
+      }
+
+      if (!meta.async) {
+        if (state.templateBundleMap && hasOwn(state.templateBundleMap, meta.pathname)) {
+          state.requests.templateHit += 1;
+          applyFulfilledTemplate(self, state.templateBundleMap[meta.pathname], meta.href);
+          return;
+        }
+        return fallbackNative();
+      }
+
+      fetchStaticTemplateBundle().then(function (map) {
+        if (meta.aborted) return;
+        if (map && hasOwn(map, meta.pathname)) {
+          state.requests.templateHit += 1;
+          applyFulfilledTemplate(self, map[meta.pathname], meta.href);
+          try {
+            self.dispatchEvent(new Event('readystatechange'));
+            self.dispatchEvent(new ProgressEvent('load'));
+            self.dispatchEvent(new ProgressEvent('loadend'));
+          } catch (_) {
+            if (typeof self.onreadystatechange === 'function') self.onreadystatechange();
+            if (typeof self.onload === 'function') self.onload();
+            if (typeof self.onloadend === 'function') self.onloadend();
+          }
+          return;
+        }
+        fallbackNative();
+      }).catch(function () {
+        fallbackNative();
+      });
+    };
+
+    XHR.prototype.__baibaokuTplPatched = true;
+  })();
+
   function toUrl(input) {
     try {
       if (typeof input === 'string') return new URL(input, location.href);
@@ -4372,14 +4828,31 @@ function makeEarlyBridgeScript(options = {}) {
       || url.pathname === '/api/worldinfo/import';
   }
 
+  function captureCallStack() {
+    var hasLimit = typeof Error === 'function' && typeof Error.stackTraceLimit === 'number';
+    var prevLimit = hasLimit ? Error.stackTraceLimit : null;
+    try {
+      // Extensions often chain 15-25 window.fetch wrappers; Chrome's default 10-frame
+      // limit clips the real caller unless temporarily raised.
+      if (hasLimit && prevLimit < 40) {
+        Error.stackTraceLimit = 40;
+      }
+      return String(new Error().stack || '');
+    } catch (_) {
+      return '';
+    } finally {
+      if (hasLimit && prevLimit !== null) {
+        try { Error.stackTraceLimit = prevLimit; } catch (_) {}
+      }
+    }
+  }
+
   function isWorldInfoListOnlySettingsGet(init) {
     if (init && init.cache === 'no-cache') return false;
-    try {
-      var stack = String(new Error().stack || '');
-      if (/\\bupdateWorldInfoList\\b/.test(stack) || /\\/scripts\\/world-info\\.js\\b/.test(stack)) {
-        return true;
-      }
-    } catch (_) {}
+    var stack = captureCallStack();
+    if (stack && (/\\bupdateWorldInfoList\\b/.test(stack) || /\\/scripts\\/world-info\\.js\\b/.test(stack))) {
+      return true;
+    }
     // Fallback when intermediate async fetch wrappers (e.g. other extensions) truncate
     // the synchronous call stack: a POST /api/settings/get firing within 2s after a
     // worldinfo mutation (/edit, /delete, /import) is updateWorldInfoList().
@@ -4414,16 +4887,28 @@ function makeEarlyBridgeScript(options = {}) {
     state.lastSaveInvalidatedAt = Date.now();
   }
 
+  function isQuickReplyPresetsOnlySettingsGet(init) {
+    if (init && init.cache === 'no-cache') return false;
+    var stack = captureCallStack();
+    if (stack && (/\\/scripts\\/extensions\\/quick-reply\\/index\\.js\\b/.test(stack) || (/\\bloadSets\\b/.test(stack) && stack.indexOf('quick-reply') !== -1))) {
+      return true;
+    }
+    return false;
+  }
+
   function makeCachedSettingsGetResponse(cache, source) {
     var headers = new Headers(cache.headers || undefined);
     headers.set('content-type', 'application/json; charset=utf-8');
     headers.set('x-baibaoku-frontend-cache', source || 'hit');
     headers.set('x-baibaoku-frontend-cache-age-ms', String(Date.now() - cache.savedAt));
-    return decorateSettingsGetResponse(new Response(cache.text, {
+    // Construct a lightweight empty-body Response and serve .json()/.text()/.clone() lazily
+    // from cache.text so we never synchronously UTF-8 encode & copy a 50MB string into a
+    // Response body stream (~135ms main-thread stall per call).
+    return decorateSettingsGetResponse(new Response(null, {
       status: cache.status || 200,
       statusText: cache.statusText || 'OK',
       headers: headers,
-    }), cache.text);
+    }), cache.text, cache);
   }
 
   function rememberSettingsRequestHeaders(headers) {
@@ -4506,37 +4991,189 @@ function makeEarlyBridgeScript(options = {}) {
       'content-type': 'application/json',
       'x-csrf-token': token,
     });
+    if (state.extensionManifestBundleEnabled !== false && !state.extensionManifestBundleCache && !state.extensionManifestBundlePending) {
+      void fetchExtensionManifestBundle(false).catch(function () { return null; });
+    }
     return startSettingsGetPrefetch('csrf-token');
   }
 
   function getSettingsThemeNameFromPayload(data) {
     if (!data || typeof data.settings !== 'string') return '';
-    var parsed = parseJsonOrNull(data.settings);
+    // Fast regex extract for power_user.theme without JSON.parsing the full multi-MB settings string.
+    var raw = data.settings;
+    var puIdx = raw.indexOf('"power_user"');
+    if (puIdx >= 0) {
+      var themeMatch = /"theme"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"/.exec(raw.slice(puIdx, puIdx + 131072));
+      if (themeMatch) {
+        try {
+          return JSON.parse('"' + themeMatch[1] + '"');
+        } catch (_) {}
+      }
+    }
+    var parsed = parseJsonOrNull(raw);
     return typeof (parsed && parsed.power_user && parsed.power_user.theme) === 'string'
       ? parsed.power_user.theme
       : '';
   }
 
-  function captureSettingsGetPayload(data) {
+  function extractBalancedJsonValue(raw, keyToken, searchFrom) {
+    if (typeof raw !== 'string') return null;
+    var keyIdx = raw.indexOf(keyToken, searchFrom || 0);
+    if (keyIdx < 0) return null;
+    var colonIdx = raw.indexOf(':', keyIdx + keyToken.length);
+    if (colonIdx < 0) return null;
+    var start = colonIdx + 1;
+    while (start < raw.length && /\\s/.test(raw.charAt(start))) start += 1;
+    var openChar = raw.charAt(start);
+    var closeChar = openChar === '{' ? '}' : (openChar === '[' ? ']' : '');
+    if (!closeChar) return null;
+    var depth = 0;
+    var inStr = false;
+    var escaped = false;
+    for (var i = start; i < raw.length; i += 1) {
+      var ch = raw.charAt(i);
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === openChar) {
+        depth += 1;
+      } else if (ch === closeChar) {
+        depth -= 1;
+        if (depth === 0) {
+          return parseJsonOrNull(raw.slice(start, i + 1));
+        }
+      }
+    }
+    return null;
+  }
+
+  function isRecentChatsMutationUrl(url, method) {
+    if (!url || url.origin !== location.origin) return false;
+    if (method === 'GET' || method === 'HEAD') return false;
+    var p = url.pathname;
+    return p === '/api/chats/save'
+      || p === '/api/chats/delete'
+      || p === '/api/chats/rename'
+      || p === '/api/chats/group/save'
+      || p === '/api/chats/group/delete'
+      || p === '/api/characters/delete'
+      || p === '/api/characters/create'
+      || p === '/api/groups/create'
+      || p === '/api/groups/delete'
+      || p === '/api/groups/edit';
+  }
+
+  function normalizeRecentChatsBodyKey(rawBody) {
+    var parsed = parseJsonOrNull(rawBody);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+    var max = Number(parsed.max);
+    var pinned = Array.isArray(parsed.pinned) ? parsed.pinned : [];
+    var metadata = Boolean(parsed.metadata);
+    return JSON.stringify({ max: Number.isFinite(max) ? max : 0, pinned: pinned, metadata: metadata });
+  }
+
+  function maybePrefetchRecentChatsFromSettings(data) {
+    if (state.recentChatsPrefetchStarted) return;
+    if (state.recentChatListEnabled === false) return;
+    if (!state.settingsRequestHeaders || !data || typeof data.settings !== 'string') return;
+    state.recentChatsPrefetchStarted = true;
+    try {
+      var raw = data.settings;
+      var puIdx = raw.indexOf('"power_user"');
+      if (puIdx >= 0 && /"auto_load_chat"\\s*:\\s*true\\b/.test(raw.slice(puIdx, puIdx + 131072))) {
+        return;
+      }
+      var acct = extractBalancedJsonValue(raw, '"accountStorage"', 0);
+      var maxDisplayed = 15;
+      var pinned = [];
+      if (acct && typeof acct === 'object') {
+        if (typeof acct.recentChatsSettings === 'string') {
+          var rcParsed = parseJsonOrNull(acct.recentChatsSettings);
+          var parsedMax = rcParsed ? parseInt(rcParsed.maxDisplayed, 10) : NaN;
+          if (Number.isFinite(parsedMax) && parsedMax >= 1) {
+            maxDisplayed = parsedMax;
+          }
+        }
+        if (typeof acct.pinnedChats === 'string') {
+          var pinParsed = parseJsonOrNull(acct.pinnedChats);
+          if (pinParsed && typeof pinParsed === 'object' && !Array.isArray(pinParsed)) {
+            pinned = Object.values(pinParsed);
+          }
+        }
+      }
+      var body = JSON.stringify({ max: maxDisplayed, pinned: pinned });
+      var headers = new Headers(state.settingsRequestHeaders);
+      headers.set('content-type', 'application/json');
+      state.requests.recentChatsPrefetch += 1;
+      var promise = rawFetch(FAST_RECENT_CHAT_LIST, {
+        method: 'POST',
+        headers: headers,
+        body: body,
+        cache: 'no-cache',
+      }).then(function (resp) {
+        if (!resp || !resp.ok) return null;
+        return resp.clone().json().then(function (arr) {
+          return Array.isArray(arr) ? resp : null;
+        }).catch(function () {
+          return null;
+        });
+      }).catch(function () {
+        return null;
+      });
+      state.recentChatsPrefetch = {
+        body: body,
+        key: normalizeRecentChatsBodyKey(body),
+        promise: promise,
+        createdAt: Date.now(),
+      };
+    } catch (_) {}
+  }
+
+  function captureSettingsGetPayload(data, cache) {
     if (!data || typeof data !== 'object') return data;
     if (Array.isArray(data.themes)) {
       state.lazyThemesArray = data.themes;
       state.lazyThemeCurrentName = getSettingsThemeNameFromPayload(data) || state.lazyThemeCurrentName || '';
     }
+    if (cache && Array.isArray(data.quickReplyPresets) && typeof cache.quickReplyPresetsJson !== 'string') {
+      try {
+        cache.quickReplyPresetsJson = JSON.stringify(data.quickReplyPresets);
+      } catch (_) {}
+    }
+    maybePrefetchRecentChatsFromSettings(data);
     return data;
   }
 
-  function decorateSettingsGetResponse(response, text) {
+  function decorateSettingsGetResponse(response, text, cache) {
     if (!response || typeof text !== 'string') return response;
     var parsedPromise = null;
+    response.text = function () {
+      return Promise.resolve(text);
+    };
     response.json = function () {
       if (!parsedPromise) {
         parsedPromise = Promise.resolve().then(function () {
           var parsed = JSON.parse(text);
-          return captureSettingsGetPayload(parsed);
+          return captureSettingsGetPayload(parsed, cache);
         });
       }
       return parsedPromise;
+    };
+    response.clone = function () {
+      return decorateSettingsGetResponse(new Response(null, {
+        status: response.status || 200,
+        statusText: response.statusText || 'OK',
+        headers: new Headers(response.headers),
+      }), text, cache);
     };
     return response;
   }
@@ -5061,8 +5698,45 @@ function makeEarlyBridgeScript(options = {}) {
   window.fetch = async function baibaokuEarlyFetch(input, init) {
     var url = toUrl(input);
     var method = getMethod(input, init);
+
+    if (
+      state.staticAssetsAccelerationEnabled !== false
+      && url
+      && url.origin === location.origin
+      && method === 'GET'
+      && !url.search
+    ) {
+      if (isBundledTemplatePath(url.pathname)) {
+        try {
+          var tplMap = await fetchStaticTemplateBundle();
+          if (tplMap && hasOwn(tplMap, url.pathname)) {
+            state.requests.templateHit += 1;
+            return new Response(tplMap[url.pathname], {
+              status: 200,
+              statusText: 'OK',
+              headers: {
+                'content-type': 'text/html; charset=utf-8',
+                'x-baibaoku-template-cache': 'hit',
+              },
+            });
+          }
+        } catch (_) {}
+      } else if (staticLocaleTokens && hasOwn(staticLocaleTokens, url.pathname)) {
+        var localeToken = staticLocaleTokens[url.pathname];
+        if (localeToken) {
+          state.requests.localeVersioned += 1;
+          var versionedLocaleUrl = url.pathname + '?_bbk_v=' + encodeURIComponent(localeToken);
+          var nextInput = (typeof Request === 'function' && input instanceof Request)
+            ? new Request(versionedLocaleUrl, input)
+            : versionedLocaleUrl;
+          return rawFetch(nextInput, init);
+        }
+      }
+    }
+
     var route = shouldIntercept(url, method);
     var worldInfoListOnlyGet = Boolean(route && route.kind === 'get' && isWorldInfoListOnlySettingsGet(init));
+    var quickReplyPresetsOnlyGet = Boolean(route && route.kind === 'get' && isQuickReplyPresetsOnlySettingsGet(init));
 
     if (!await shouldUseFastRoute(route, input, init)) {
       var originalResponse = await rawFetch(input, init);
@@ -5080,6 +5754,9 @@ function makeEarlyBridgeScript(options = {}) {
       }
       if (originalResponse && originalResponse.ok && isWorldInfoMutationUrl(url, method)) {
         state.lastWorldInfoMutationAt = Date.now();
+      }
+      if (originalResponse && originalResponse.ok && isRecentChatsMutationUrl(url, method)) {
+        state.recentChatsPrefetch = null;
       }
       if (originalResponse && originalResponse.ok && shouldInvalidateSettingsGetCache(url, method)) {
         clearSettingsGetCache('mutation:' + url.pathname);
@@ -5118,6 +5795,14 @@ function makeEarlyBridgeScript(options = {}) {
           }
         }
         if (state.settingsGetCache) {
+          if (quickReplyPresetsOnlyGet && typeof state.settingsGetCache.quickReplyPresetsJson === 'string') {
+            state.requests.frontendCache += 1;
+            state.requests.quickReplyPresets += 1;
+            return makeJsonResponse(
+              { quickReplyPresets: JSON.parse(state.settingsGetCache.quickReplyPresetsJson) },
+              { 'x-baibaoku-frontend-cache': 'quick-reply-hit' },
+            );
+          }
           state.requests.frontendCache += 1;
           return makeCachedSettingsGetResponse(state.settingsGetCache, 'hit');
         }
@@ -5125,6 +5810,13 @@ function makeEarlyBridgeScript(options = {}) {
           state.requests.frontendCache += 1;
           var pendingCache = await state.settingsGetPending;
           if (pendingCache) {
+            if (quickReplyPresetsOnlyGet && typeof pendingCache.quickReplyPresetsJson === 'string') {
+              state.requests.quickReplyPresets += 1;
+              return makeJsonResponse(
+                { quickReplyPresets: JSON.parse(pendingCache.quickReplyPresetsJson) },
+                { 'x-baibaoku-frontend-cache': 'quick-reply-hit' },
+              );
+            }
             return makeCachedSettingsGetResponse(pendingCache, 'pending');
           }
         }
@@ -5186,6 +5878,26 @@ function makeEarlyBridgeScript(options = {}) {
         return callOriginal(input, init);
       }
 
+      if (route.kind === 'recentChats' && state.recentChatsPrefetch) {
+        var prefetchEntry = state.recentChatsPrefetch;
+        if (Date.now() - prefetchEntry.createdAt <= 30000) {
+          var incomingRecentBody = await bodyToText(fastInit.body);
+          var incomingRecentKey = normalizeRecentChatsBodyKey(incomingRecentBody);
+          if (incomingRecentBody === prefetchEntry.body || (incomingRecentKey && incomingRecentKey === prefetchEntry.key)) {
+            state.recentChatsPrefetch = null;
+            try {
+              var prefetchedRecentResp = await prefetchEntry.promise;
+              if (prefetchedRecentResp && prefetchedRecentResp.ok) {
+                state.requests.recentChatsPrefetchHit += 1;
+                return prefetchedRecentResp;
+              }
+            } catch (_) {}
+          }
+        } else {
+          state.recentChatsPrefetch = null;
+        }
+      }
+
       var response = await rawFetch(route.fastPath, fastInit);
       if (response && response.ok) {
         if (route.kind === 'get') {
@@ -5207,11 +5919,11 @@ function makeEarlyBridgeScript(options = {}) {
           var settingsGetCache = await state.settingsGetPending;
           if (!settingsGetCache) {
             staleFallbackText = await response.text();
-            return decorateSettingsGetResponse(new Response(staleFallbackText, {
+            return decorateSettingsGetResponse(new Response(null, {
               status: response.status || 200,
               statusText: response.statusText || 'OK',
               headers: response.headers,
-            }), staleFallbackText);
+            }), staleFallbackText, null);
           }
           return makeCachedSettingsGetResponse(settingsGetCache, 'miss');
         } else if (route.kind === 'characters') {
@@ -5369,12 +6081,15 @@ export function closeStEndpointCaches() {
 
 export function registerStEndpoints(router, manager) {
     registerSaveGenerateEndpoints(router);
+    registerStaticAssetsEndpoints(router);
     warmFastVersionCache();
 
-    router.get('/v1/extensions/manifest-bundle', (req, res) => {
+    router.get('/v1/extensions/manifest-bundle', async (req, res) => {
         try {
+            const config = await getSettingsFastConfigSafe(req, manager);
             res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-            res.json(buildExtensionManifestBundle(req));
+            const bundle = buildExtensionManifestBundle(req);
+            res.json(applyExtensionManifestVersionTokens(req, bundle, config.staticAssetsAccelerationEnabled !== false));
         } catch (error) {
             console.error('[baibaoku] Error in extension manifest bundle endpoint:', error);
             res.status(500).json({ error: true, message: error.message });
@@ -5398,9 +6113,25 @@ export function registerStEndpoints(router, manager) {
     router.get('/v1/early/bridge.js', async (req, res) => {
         try {
             const config = await getSettingsFastConfigSafe(req, manager);
+            const { script, hash } = getEarlyBridgeScriptAndHash(config);
+            const requestedVersion = String(req.query?.v || '').trim();
+            const isVersionedHit = Boolean(
+                config.staticAssetsAccelerationEnabled !== false
+                && requestedVersion
+                && requestedVersion === hash,
+            );
             res.type('application/javascript; charset=utf-8');
-            res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-            res.send(makeEarlyBridgeScript(config));
+            if (isVersionedHit) {
+                const etag = `W/"bbk-eb-${hash}"`;
+                res.set('ETag', etag);
+                res.set('Cache-Control', 'private, max-age=31536000, immutable');
+                if (String(req.headers['if-none-match'] || '').includes(hash)) {
+                    return res.status(304).end();
+                }
+            } else {
+                res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+            }
+            res.send(script);
         } catch (error) {
             console.error('[baibaoku] Error in early bridge endpoint:', error);
             res.status(500).type('application/javascript; charset=utf-8').send(`console.error(${JSON.stringify(error.message)});`);

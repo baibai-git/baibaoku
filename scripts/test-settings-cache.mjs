@@ -849,11 +849,14 @@ test('fast-get supports ETag 204 conditional validation, IndexedDB replay, fast-
         let serverFastGetCalls = 0;
         let serverFastSaveCalls = 0;
         let serverVersionCalls = 0;
+        let serverStartupCounts = Object.create(null);
+        let qrSaveGzipSeen = false;
         const makeSandbox = () => {
             const sb = {
                 location: { origin: 'https://example.test', href: 'https://example.test/', hostname: 'example.test' },
                 document: { documentElement: null, head: null, createElement: () => ({ style: {} }), getElementById: () => null },
                 indexedDB: createMockIndexedDB(),
+                CompressionStream,
                 Headers, Request, Response, URL, Blob, TextEncoder, setTimeout, clearTimeout, console,
                 fetch: async (input, init = {}) => {
                     const url = typeof input === 'string' ? input : input.url;
@@ -878,6 +881,22 @@ test('fast-get supports ETag 204 conditional validation, IndexedDB replay, fast-
                     if (url.endsWith('/v1/fast-version')) {
                         serverVersionCalls += 1;
                         return new Response(JSON.stringify({ pkgVersion: '1.19.0' }), { status: 200, headers: { 'content-type': 'application/json' } });
+                    }
+                    if (url.endsWith('/api/quick-replies/save')) {
+                        if (hdrs.get('content-encoding') === 'gzip') qrSaveGzipSeen = true;
+                        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+                    }
+                    for (const p of ['/api/avatars/get', '/v1/characters/fast-all', '/api/groups/all', '/api/backgrounds/all', '/api/backgrounds/folders', '/api/image-metadata/all']) {
+                        if (url.endsWith(p)) {
+                            serverStartupCounts[p] = (serverStartupCounts[p] || 0) + 1;
+                            const body = p === '/api/avatars/get' ? '["a.png"]'
+                                : p === '/v1/characters/fast-all' ? '[{"avatar":"c.png"}]'
+                                : p === '/api/groups/all' ? '[]'
+                                : p === '/api/backgrounds/all' ? '{"images":[]}'
+                                : p === '/api/backgrounds/folders' ? '{"folders":[]}'
+                                : '{"images":{}}';
+                            return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+                        }
                     }
                     return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
                 },
@@ -923,6 +942,46 @@ test('fast-get supports ETag 204 conditional validation, IndexedDB replay, fast-
         assert.equal(v2.pkgVersion, '1.19.0');
         assert.equal(serverVersionCalls, 1);
         assert.equal(sb1.__baibaokuEarlyBridge.requests.versionCacheHit, 1);
+
+        // Parallel startup read APIs were prefetched after fast-get and consumed with zero extra round trips!
+        const avRes = await sb1.fetch('/api/avatars/get', { method: 'POST', headers: { 'x-csrf-token': 't' } });
+        assert.equal(avRes.headers.get('x-baibaoku-startup-prefetch'), 'hit');
+        assert.deepEqual(await avRes.json(), ['a.png']);
+
+        const chRes = await sb1.fetch('/api/characters/all', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': 't' }, body: '{}' });
+        assert.equal(chRes.headers.get('x-baibaoku-startup-prefetch'), 'hit');
+        assert.deepEqual(await chRes.json(), [{ avatar: 'c.png' }]);
+
+        const grRes = await sb1.fetch('/api/groups/all', { method: 'POST', headers: { 'x-csrf-token': 't' } });
+        assert.equal(grRes.headers.get('x-baibaoku-startup-prefetch'), 'hit');
+
+        const bgRes = await sb1.fetch('/api/backgrounds/all', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': 't' }, body: '{}' });
+        assert.equal(bgRes.headers.get('x-baibaoku-startup-prefetch'), 'hit');
+
+        const fdRes = await sb1.fetch('/api/backgrounds/folders', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': 't' }, body: '{}' });
+        assert.equal(fdRes.headers.get('x-baibaoku-startup-prefetch'), 'hit');
+
+        const imRes = await sb1.fetch('/api/image-metadata/all', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': 't' }, body: JSON.stringify({ prefix: 'backgrounds/' }) });
+        assert.equal(imRes.headers.get('x-baibaoku-startup-prefetch'), 'hit');
+
+        assert.equal(sb1.__baibaokuEarlyBridge.requests.startupPrefetchHit, 6);
+        assert.equal(serverStartupCounts['/api/avatars/get'], 1);
+        assert.equal(serverStartupCounts['/v1/characters/fast-all'], 1);
+        assert.equal(serverStartupCounts['/api/groups/all'], 1);
+        assert.equal(serverStartupCounts['/api/backgrounds/all'], 1);
+        assert.equal(serverStartupCounts['/api/backgrounds/folders'], 1);
+        assert.equal(serverStartupCounts['/api/image-metadata/all'], 1);
+
+        // Large /api/quick-replies/save on non-local host compresses request body with gzip
+        const bigQrBody = JSON.stringify({ name: 'BigQR', qrList: Array.from({ length: 120 }, (_, i) => ({ id: i, message: 'hello world '.repeat(20) })) });
+        const qrSaveRes = await sb1.fetch('/api/quick-replies/save', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': 't' },
+            body: bigQrBody,
+        });
+        assert.equal(qrSaveRes.status, 200);
+        assert.equal(qrSaveGzipSeen, true, 'quick-replies/save must compress large upload with gzip on non-local host');
+        assert.equal(sb1.__baibaokuEarlyBridge.requests.quickReplySaveGzip, 1);
 
         // Second page load: reads IDB, sends ETag, receives 204, replays full JSON locally!
         const sb2 = makeSandbox();

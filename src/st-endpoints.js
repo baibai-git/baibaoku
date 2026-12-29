@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import bytes from 'bytes';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
@@ -3867,6 +3868,17 @@ export function getEarlyBridgeScriptAndHash(options = {}) {
     return entry;
 }
 
+const ST_SRC_ENDPOINTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'src', 'endpoints');
+const HAS_IMAGE_METADATA_API = fs.existsSync(path.join(ST_SRC_ENDPOINTS_DIR, 'image-metadata.js'));
+const HAS_BACKGROUNDS_FOLDERS_API = (() => {
+    try {
+        const bgPath = path.join(ST_SRC_ENDPOINTS_DIR, 'backgrounds.js');
+        return fs.existsSync(bgPath) && fs.readFileSync(bgPath, 'utf8').includes("'/folders'");
+    } catch {
+        return false;
+    }
+})();
+
 export function getEarlyBridgeVersionHash(options = {}) {
     return getEarlyBridgeScriptAndHash(options).hash;
 }
@@ -3915,6 +3927,8 @@ function makeEarlyBridgeScript(options = {}) {
   var VERSION_ACCELERATION_ENABLED = ${JSON.stringify(versionAccelerationEnabled)};
   var CHAT_KEYBOARD_SCAN_REDUCTION_ENABLED = ${JSON.stringify(chatKeyboardScanReductionEnabled)};
   var STATIC_ASSETS_ACCELERATION_ENABLED = ${JSON.stringify(staticAssetsAccelerationEnabled)};
+  var HAS_BACKGROUNDS_FOLDERS_API = ${JSON.stringify(HAS_BACKGROUNDS_FOLDERS_API)};
+  var HAS_IMAGE_METADATA_API = ${JSON.stringify(HAS_IMAGE_METADATA_API)};
 
   if (window[FLAG] && window[FLAG].installed) {
     return;
@@ -3956,6 +3970,9 @@ function makeEarlyBridgeScript(options = {}) {
   if (typeof state.requests.settingsIdbHit !== 'number') state.requests.settingsIdbHit = 0;
   if (typeof state.requests.saveLoadedSkip !== 'number') state.requests.saveLoadedSkip = 0;
   if (typeof state.requests.versionCacheHit !== 'number') state.requests.versionCacheHit = 0;
+  if (typeof state.requests.startupPrefetch !== 'number') state.requests.startupPrefetch = 0;
+  if (typeof state.requests.startupPrefetchHit !== 'number') state.requests.startupPrefetchHit = 0;
+  if (typeof state.requests.quickReplySaveGzip !== 'number') state.requests.quickReplySaveGzip = 0;
   if (typeof state.requests.templateBundle !== 'number') state.requests.templateBundle = 0;
   if (typeof state.requests.templateHit !== 'number') state.requests.templateHit = 0;
   if (typeof state.requests.localeVersioned !== 'number') state.requests.localeVersioned = 0;
@@ -3973,6 +3990,8 @@ function makeEarlyBridgeScript(options = {}) {
   state.settingsRequestHeaders = state.settingsRequestHeaders || null;
   state.recentChatsPrefetch = null;
   state.recentChatsPrefetchStarted = false;
+  state.startupPrefetchMap = Object.create(null);
+  state.startupPrefetchStarted = false;
   state.lazyThemesArray = state.lazyThemesArray || null;
   if (!state.lazyThemeFetchPending || typeof state.lazyThemeFetchPending !== 'object') {
     state.lazyThemeFetchPending = Object.create(null);
@@ -5275,6 +5294,115 @@ function makeEarlyBridgeScript(options = {}) {
     } catch (_) {}
   }
 
+  function invalidateStartupPrefetchForUrl(url, method) {
+    if (!url || url.origin !== location.origin) return;
+    if (method === 'GET' || method === 'HEAD') return;
+    var p = url.pathname;
+    if (p.indexOf('/api/avatars/') === 0 && p !== '/api/avatars/get') {
+      delete state.startupPrefetchMap['/api/avatars/get'];
+    } else if (p.indexOf('/api/characters/') === 0 && p !== '/api/characters/all' && p !== '/api/characters/get') {
+      delete state.startupPrefetchMap['/api/characters/all'];
+    } else if (p.indexOf('/api/groups/') === 0 && p !== '/api/groups/all') {
+      delete state.startupPrefetchMap['/api/groups/all'];
+    } else if (p.indexOf('/api/backgrounds/') === 0 && p !== '/api/backgrounds/all' && p !== '/api/backgrounds/folders') {
+      delete state.startupPrefetchMap['/api/backgrounds/all'];
+      delete state.startupPrefetchMap['/api/backgrounds/folders'];
+    } else if (p.indexOf('/api/image-metadata/') === 0 && p !== '/api/image-metadata/all') {
+      delete state.startupPrefetchMap['/api/image-metadata/all'];
+    }
+  }
+
+  function startSingleStartupPrefetch(pathname, fetchUrl, bodyStr, matchKind) {
+    if (!state.settingsRequestHeaders || state.startupPrefetchMap[pathname]) return;
+    var headers = new Headers(state.settingsRequestHeaders);
+    var opts = {
+      method: 'POST',
+      headers: headers,
+      cache: 'no-cache',
+    };
+    if (typeof bodyStr === 'string') {
+      headers.set('content-type', 'application/json');
+      opts.body = bodyStr;
+    } else {
+      headers.delete('content-type');
+    }
+    state.requests.startupPrefetch += 1;
+    var promise = rawFetch(fetchUrl, opts).then(function (resp) {
+      if (!resp || !resp.ok) return null;
+      return resp.text().then(function (text) {
+        if (!text) return null;
+        return {
+          text: text,
+          contentType: resp.headers.get('content-type') || 'application/json; charset=utf-8',
+        };
+      }).catch(function () { return null; });
+    }).catch(function () { return null; });
+    state.startupPrefetchMap[pathname] = {
+      matchKind: matchKind,
+      promise: promise,
+      createdAt: Date.now(),
+    };
+  }
+
+  function maybePrefetchStartupReadApis() {
+    if (state.startupPrefetchStarted) return;
+    if (state.staticAssetsAccelerationEnabled === false || state.settingsAccelerationEnabled === false) return;
+    if (!state.settingsRequestHeaders) return;
+    state.startupPrefetchStarted = true;
+    try {
+      startSingleStartupPrefetch('/api/avatars/get', '/api/avatars/get', null, 'empty');
+      startSingleStartupPrefetch(
+        '/api/characters/all',
+        state.characterListAccelerationEnabled !== false ? FAST_CHARACTER_LIST : '/api/characters/all',
+        '{}',
+        'empty',
+      );
+      startSingleStartupPrefetch('/api/groups/all', '/api/groups/all', null, 'empty');
+      startSingleStartupPrefetch('/api/backgrounds/all', '/api/backgrounds/all', '{}', 'empty');
+      if (HAS_BACKGROUNDS_FOLDERS_API) {
+        startSingleStartupPrefetch('/api/backgrounds/folders', '/api/backgrounds/folders', '{}', 'empty');
+      }
+      if (HAS_IMAGE_METADATA_API) {
+        startSingleStartupPrefetch('/api/image-metadata/all', '/api/image-metadata/all', JSON.stringify({ prefix: 'backgrounds/' }), 'bgPrefix');
+      }
+    } catch (_) {}
+  }
+
+  async function tryConsumeStartupPrefetch(pathname, body) {
+    var entry = state.startupPrefetchMap[pathname];
+    if (!entry) return null;
+    if (Date.now() - entry.createdAt > 30000) {
+      delete state.startupPrefetchMap[pathname];
+      return null;
+    }
+    var rawText = await bodyToText(body);
+    var trimmed = typeof rawText === 'string' ? rawText.trim() : '';
+    var matched = false;
+    if (entry.matchKind === 'empty') {
+      matched = !trimmed || trimmed === '{}' || isPlainEmptyObject(parseJsonOrNull(trimmed));
+    } else if (entry.matchKind === 'bgPrefix') {
+      var parsed = parseJsonOrNull(trimmed);
+      matched = Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.prefix === 'backgrounds/' && Object.keys(parsed).length === 1);
+    }
+    if (!matched) return null;
+    delete state.startupPrefetchMap[pathname];
+    try {
+      var payload = await entry.promise;
+      if (payload && typeof payload.text === 'string') {
+        state.requests.startupPrefetchHit += 1;
+        return new Response(payload.text, {
+          status: 200,
+          statusText: 'OK',
+          headers: {
+            'content-type': payload.contentType || 'application/json; charset=utf-8',
+            'x-baibaoku-startup-prefetch': 'hit',
+          },
+        });
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function captureSettingsGetPayload(data, cache) {
     if (!data || typeof data !== 'object') return data;
     if (typeof data.settings === 'string' && data.settings.length > 2) {
@@ -5290,6 +5418,7 @@ function makeEarlyBridgeScript(options = {}) {
       } catch (_) {}
     }
     maybePrefetchRecentChatsFromSettings(data);
+    maybePrefetchStartupReadApis();
     return data;
   }
 
@@ -5896,6 +6025,30 @@ function makeEarlyBridgeScript(options = {}) {
     var quickReplyPresetsOnlyGet = Boolean(route && route.kind === 'get' && isQuickReplyPresetsOnlySettingsGet(init));
 
     if (!await shouldUseFastRoute(route, input, init)) {
+      if (url && url.origin === location.origin && method === 'POST') {
+        if (state.startupPrefetchMap[url.pathname]) {
+          var prefetchedStartupResp = await tryConsumeStartupPrefetch(url.pathname, await getReplayBody(input, init, method));
+          if (prefetchedStartupResp) {
+            return prefetchedStartupResp;
+          }
+        }
+        if (url.pathname === '/api/quick-replies/save' && !isLocalOrPrivateHost(location.hostname)) {
+          try {
+            var qrInit = await makeFastInit(input, init, 'POST');
+            var qrGzipInit = await gzipFastSaveInit(qrInit);
+            if (qrGzipInit && qrGzipInit.headers && qrGzipInit.headers.get('content-encoding') === 'gzip') {
+              var qrResp = await rawFetch(url.href, qrGzipInit);
+              if (qrResp && qrResp.ok) {
+                state.requests.quickReplySaveGzip += 1;
+                if (shouldInvalidateSettingsGetCache(url, method)) {
+                  clearSettingsGetCache('mutation:' + url.pathname);
+                }
+                return qrResp;
+              }
+            }
+          } catch (_) {}
+        }
+      }
       var originalResponse = await rawFetch(input, init);
       if (originalResponse && originalResponse.ok && url && url.origin === location.origin && method === 'GET' && url.pathname === '/csrf-token') {
         void handleCsrfTokenResponse(originalResponse.clone()).catch(function (error) {
@@ -5914,6 +6067,9 @@ function makeEarlyBridgeScript(options = {}) {
       }
       if (originalResponse && originalResponse.ok && isRecentChatsMutationUrl(url, method)) {
         state.recentChatsPrefetch = null;
+      }
+      if (originalResponse && originalResponse.ok) {
+        invalidateStartupPrefetchForUrl(url, method);
       }
       if (originalResponse && originalResponse.ok && shouldInvalidateSettingsGetCache(url, method)) {
         clearSettingsGetCache('mutation:' + url.pathname);
@@ -6104,6 +6260,13 @@ function makeEarlyBridgeScript(options = {}) {
         }
         state.lastSyncedSettingsText = null;
         return callOriginal(input, init);
+      }
+
+      if (route.kind === 'characters' && state.startupPrefetchMap['/api/characters/all']) {
+        var prefetchedCharsResp = await tryConsumeStartupPrefetch('/api/characters/all', fastInit.body);
+        if (prefetchedCharsResp) {
+          return prefetchedCharsResp;
+        }
       }
 
       if (route.kind === 'recentChats' && state.recentChatsPrefetch) {

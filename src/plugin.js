@@ -1,5 +1,5 @@
 // 主代码,由根目录 index.js 在自更新之后加载;插件信息 info 在 index.js 里。
-import { registerApi } from './api.js';
+import { getClientScriptVersionHash, registerApi } from './api.js';
 import { DatabaseManager } from './database.js';
 import { VectorStore } from './vector-store.js';
 import { installEarlyBridge } from './early-bridge-installer.js';
@@ -34,6 +34,7 @@ export async function init(router) {
     installStaticAssetsHooks({
         getUserConfig: (req) => getSettingsFastConfigSafe(req, manager),
         getEarlyBridgeVersionHash,
+        getClientScriptVersionHash,
     });
 }
 

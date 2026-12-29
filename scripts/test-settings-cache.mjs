@@ -13,7 +13,7 @@ fs.writeFileSync(tempConfigPath, 'extensions:\n  enabled: true\n  autoUpdate: fa
 const { setConfigFilePath } = await import('../../../src/util.js');
 setConfigFilePath(tempConfigPath);
 
-const { registerStEndpoints, closeStEndpointCaches } = await import('../src/st-endpoints.js');
+const { registerStEndpoints, closeStEndpointCaches, getEarlyBridgeScriptAndHash } = await import('../src/st-endpoints.js');
 
 function createFakeUserFixture() {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'baibaoku-settings-cache-'));
@@ -95,6 +95,12 @@ function createFakeRouter() {
             getHeader(key) { return resHeaders.get(String(key).toLowerCase()); },
             send(payload) {
                 sentBody = payload;
+                resolved = true;
+                resolveDone();
+                return this;
+            },
+            end(payload) {
+                if (payload !== undefined) sentBody = payload;
                 resolved = true;
                 resolveDone();
                 return this;
@@ -743,6 +749,188 @@ test('early bridge serves lazy cached settings responses, quick-reply fast path,
         panelEl.classList.remove('closedDrawer');
         for (const cb of observerCallbacks) cb();
         assert.equal(origSortableCalls.length, 1, 'must NOT init stock sortable if custom preset drag already owns the list');
+    } finally {
+        closeStEndpointCaches();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('fast-get supports ETag 204 conditional validation, IndexedDB replay, fast-save loaded-skip, and version cache', async () => {
+    const { root, directories } = createFakeUserFixture();
+    try {
+        const settingsObj = { power_user: { theme: 'ThemeB', auto_load_chat: true }, flag: 1 };
+        const settingsPretty = JSON.stringify(settingsObj, null, 4);
+        fs.writeFileSync(path.join(directories.root, 'settings.json'), settingsPretty, 'utf8');
+
+        const { invoke } = createFakeRouter();
+
+        // 1. Backend /v1/settings/fast-get returns X-Baibaoku-Settings-Etag on 200 and 204 on matching ETag
+        const res1 = await invoke('POST', '/v1/settings/fast-get', {
+            directories,
+            headers: { 'x-baibaoku-lazy-themes': '1' },
+        });
+        assert.equal(res1.statusCode, 200);
+        const etag1 = res1.headers['x-baibaoku-settings-etag'];
+        assert.match(etag1, /^bbk-sg-[0-9a-f]{24}$/);
+
+        const res204 = await invoke('POST', '/v1/settings/fast-get', {
+            directories,
+            headers: { 'x-baibaoku-lazy-themes': '1', 'x-baibaoku-settings-etag': etag1 },
+        });
+        assert.equal(res204.statusCode, 204, 'matching x-baibaoku-settings-etag must return 204 No Content');
+        assert.equal(res204.headers['x-baibaoku-settings-etag'], etag1);
+        assert.equal(res204.headers['x-baibaoku-response-cache'], 'etag-hit');
+        assert.equal(res204.rawBody, null);
+
+        // After mutating settings via fast-save, old ETag misses and returns 200 with a new ETag
+        const saveRes = await invoke('POST', '/v1/settings/fast-save', {
+            directories,
+            body: { power_user: { theme: 'ThemeB', auto_load_chat: true }, flag: 2 },
+        });
+        assert.equal(saveRes.statusCode, 200);
+
+        const resAfterMut = await invoke('POST', '/v1/settings/fast-get', {
+            directories,
+            headers: { 'x-baibaoku-lazy-themes': '1', 'x-baibaoku-settings-etag': etag1 },
+        });
+        assert.equal(resAfterMut.statusCode, 200, 'stale ETag after mutation must return fresh 200');
+        const etag2 = resAfterMut.headers['x-baibaoku-settings-etag'];
+        assert.notEqual(etag2, etag1);
+
+        // 2. Frontend early/bridge.js IndexedDB cache + 204 replay + fast-save loaded-skip + version cache
+        const { script } = getEarlyBridgeScriptAndHash({
+            settingsAccelerationEnabled: true,
+            lazyThemeLoadingEnabled: true,
+            versionAccelerationEnabled: true,
+        });
+
+        // Minimal in-memory mock IndexedDB shared across two simulated page loads
+        const idbBackingStore = new Map();
+        function createMockIndexedDB() {
+            return {
+                open() {
+                    const req = {};
+                    queueMicrotask(() => {
+                        const db = {
+                            objectStoreNames: { contains: () => true },
+                            createObjectStore() {},
+                            transaction() {
+                                return {
+                                    objectStore() {
+                                        return {
+                                            get(k) {
+                                                const r = {};
+                                                queueMicrotask(() => {
+                                                    r.result = idbBackingStore.get(k);
+                                                    r.onsuccess?.();
+                                                });
+                                                return r;
+                                            },
+                                            put(v, k) {
+                                                idbBackingStore.set(k, v);
+                                            },
+                                        };
+                                    },
+                                };
+                            },
+                        };
+                        req.result = db;
+                        req.onupgradeneeded?.();
+                        req.onsuccess?.();
+                    });
+                    return req;
+                },
+            };
+        }
+
+        const payloadPretty = JSON.stringify({ power_user: { theme: 'TestTheme', auto_load_chat: true }, flag: 2 }, null, 4);
+        const fullPayloadText = JSON.stringify({ settings: payloadPretty, themes: [{ name: 'TestTheme' }], world_names: [] });
+
+        let serverFastGetCalls = 0;
+        let serverFastSaveCalls = 0;
+        let serverVersionCalls = 0;
+        const makeSandbox = () => {
+            const sb = {
+                location: { origin: 'https://example.test', href: 'https://example.test/', hostname: 'example.test' },
+                document: { documentElement: null, head: null, createElement: () => ({ style: {} }), getElementById: () => null },
+                indexedDB: createMockIndexedDB(),
+                Headers, Request, Response, URL, Blob, TextEncoder, setTimeout, clearTimeout, console,
+                fetch: async (input, init = {}) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const hdrs = new Headers(init.headers);
+                    if (url.endsWith('/v1/settings/fast-get')) {
+                        serverFastGetCalls += 1;
+                        if (hdrs.get('x-baibaoku-settings-etag') === 'bbk-sg-testetag123456') {
+                            return new Response(null, {
+                                status: 204,
+                                headers: { 'x-baibaoku-settings-etag': 'bbk-sg-testetag123456', 'x-baibaoku-response-cache': 'etag-hit' },
+                            });
+                        }
+                        return new Response(fullPayloadText, {
+                            status: 200,
+                            headers: { 'content-type': 'application/json', 'x-baibaoku-settings-etag': 'bbk-sg-testetag123456' },
+                        });
+                    }
+                    if (url.endsWith('/v1/settings/fast-save')) {
+                        serverFastSaveCalls += 1;
+                        return new Response(JSON.stringify({ result: 'ok' }), { status: 200, headers: { 'content-type': 'application/json' } });
+                    }
+                    if (url.endsWith('/v1/fast-version')) {
+                        serverVersionCalls += 1;
+                        return new Response(JSON.stringify({ pkgVersion: '1.19.0' }), { status: 200, headers: { 'content-type': 'application/json' } });
+                    }
+                    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+                },
+            };
+            sb.window = sb;
+            sb.globalThis = sb;
+            vm.runInNewContext(script, sb, { filename: 'early-bridge.js' });
+            return sb;
+        };
+
+        // First page load: misses IDB, receives 200, populates IDB
+        const sb1 = makeSandbox();
+        const r1 = await sb1.fetch('/api/settings/get', { method: 'POST', headers: { 'x-csrf-token': 't' }, body: '{}' });
+        const d1 = await r1.json();
+        assert.equal(d1.settings, payloadPretty);
+        assert.equal(serverFastGetCalls, 1);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(idbBackingStore.get('fast-get:lazy')?.etag, 'bbk-sg-testetag123456');
+
+        // Unchanged fast-save on sb1 skips network upload completely!
+        const noopSaveRes = await sb1.fetch('/api/settings/save', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': 't' },
+            body: JSON.stringify({ power_user: { theme: 'TestTheme', auto_load_chat: true }, flag: 2 }),
+        });
+        assert.equal(noopSaveRes.headers.get('x-baibaoku-frontend-cache'), 'loaded-skip');
+        assert.equal(serverFastSaveCalls, 0, 'identical settings save must skip upload');
+        assert.equal(sb1.__baibaokuEarlyBridge.requests.saveLoadedSkip, 1);
+
+        // Changed fast-save actually uploads!
+        const realSaveRes = await sb1.fetch('/api/settings/save', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': 't' },
+            body: JSON.stringify({ power_user: { theme: 'TestTheme', auto_load_chat: true }, flag: 99 }),
+        });
+        assert.equal(realSaveRes.status, 200);
+        assert.equal(serverFastSaveCalls, 1, 'modified settings save must upload to server');
+
+        // Duplicate GET /version only hits network once
+        const v1 = await (await sb1.fetch('/version')).json();
+        const v2 = await (await sb1.fetch('/version')).json();
+        assert.equal(v1.pkgVersion, '1.19.0');
+        assert.equal(v2.pkgVersion, '1.19.0');
+        assert.equal(serverVersionCalls, 1);
+        assert.equal(sb1.__baibaokuEarlyBridge.requests.versionCacheHit, 1);
+
+        // Second page load: reads IDB, sends ETag, receives 204, replays full JSON locally!
+        const sb2 = makeSandbox();
+        const r2 = await sb2.fetch('/api/settings/get', { method: 'POST', headers: { 'x-csrf-token': 't' }, body: '{}' });
+        const d2 = await r2.json();
+        assert.equal(d2.settings, payloadPretty);
+        assert.equal(sb2.__baibaokuEarlyBridge.requests.settingsIdbHit, 1);
+        assert.equal(r2.headers.get('x-baibaoku-settings-idb'), 'hit');
     } finally {
         closeStEndpointCaches();
         fs.rmSync(root, { recursive: true, force: true });

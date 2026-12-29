@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
     API_VERSION,
     PLUGIN_ID,
@@ -31,6 +32,13 @@ import {
     updatePresetBackupNote,
 } from './preset-backups.js';
 
+const CLIENT_SCRIPT_HASH = crypto.createHash('sha1').update(CLIENT_SCRIPT, 'utf8').digest('hex').slice(0, 12);
+const CLIENT_SCRIPT_ETAG = `W/"bbk-cl-${CLIENT_SCRIPT_HASH}"`;
+
+export function getClientScriptVersionHash() {
+    return CLIENT_SCRIPT_HASH;
+}
+
 export function registerApi(router, manager, vectorStore) {
     registerStEndpoints(router, manager);
     registerStUpdaterRoutes(router);
@@ -45,7 +53,18 @@ export function registerApi(router, manager, vectorStore) {
     }));
 
     router.get('/v1/client.js', route(async (req, res) => {
+        const requestedHash = String(req.query?.v || '').trim();
         res.type('application/javascript; charset=utf-8');
+        res.set('ETag', CLIENT_SCRIPT_ETAG);
+        res.set(
+            'Cache-Control',
+            requestedHash === CLIENT_SCRIPT_HASH
+                ? 'private, max-age=31536000, immutable'
+                : 'private, no-cache',
+        );
+        if (String(req.get('if-none-match') || '').trim() === CLIENT_SCRIPT_ETAG) {
+            return res.status(304).end();
+        }
         res.send(CLIENT_SCRIPT);
     }));
 

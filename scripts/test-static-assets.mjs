@@ -45,6 +45,10 @@ const {
     getEarlyBridgeVersionHash,
     registerStEndpoints,
 } = await import('../src/st-endpoints.js');
+const {
+    getClientScriptVersionHash,
+    registerApi,
+} = await import('../src/api.js');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -586,5 +590,74 @@ test('early/bridge.js serves bundled templates via async/sync XHR & fetch, versi
     } finally {
         await new Promise((resolve) => server.close(resolve));
         invalidateStaticAssetsCache();
+    }
+});
+
+test('thumbnail SWR cache upgrades Express max-age=0 safely and v1/client.js supports immutable ?v=<hash>', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'baibaoku-thumb-client-'));
+    try {
+        const pubDir = path.join(tmpRoot, 'public');
+        const thumbDir = path.join(tmpRoot, 'thumbs');
+        fs.mkdirSync(pubDir, { recursive: true });
+        fs.mkdirSync(thumbDir, { recursive: true });
+        fs.writeFileSync(path.join(pubDir, 'index.html'), '<!DOCTYPE html><html><head></head><body></body></html>', 'utf8');
+        fs.writeFileSync(path.join(thumbDir, 'avatar.png'), Buffer.from('fake-png-bytes'));
+
+        const app = express();
+        const router = express.Router();
+        const fakeManager = { get: async () => ({ exists: false }), set: async () => {} };
+        registerApi(router, fakeManager, null);
+        app.use('/api/plugins/baibaoku', router);
+        app.get('/', (req, res) => res.sendFile('index.html', { root: pubDir }));
+        app.get('/thumbnail', (req, res) => {
+            if (req.query.nocache === '1') {
+                res.setHeader('Cache-Control', 'no-cache');
+            }
+            res.sendFile('avatar.png', { root: thumbDir });
+        });
+
+        installStaticAssetsHooks({
+            stRoot: tmpRoot,
+            publicDir: pubDir,
+            getClientScriptVersionHash,
+        });
+
+        const { server, port } = await listenApp(app);
+        try {
+            // 1. /thumbnail upgrades Express send default max-age=0 to private SWR cache
+            const t1 = await httpRequest(port, '/thumbnail?type=avatar&file=avatar.png');
+            assert.equal(t1.status, 200);
+            assert.equal(t1.headers['cache-control'], 'private, max-age=300, stale-while-revalidate=86400');
+
+            // 2. /thumbnail with baibaoku_raw=1 or explicit no-cache keeps original Cache-Control
+            const tRaw = await httpRequest(port, '/thumbnail?type=avatar&file=avatar.png&baibaoku_raw=1');
+            assert.equal(tRaw.headers['cache-control'], 'public, max-age=0');
+            const tNoCache = await httpRequest(port, '/thumbnail?type=avatar&file=avatar.png&nocache=1');
+            assert.equal(tNoCache.headers['cache-control'], 'no-cache');
+
+            // 3. GET / injects clientJsUrl with ?v=<hash>, and /v1/client.js serves immutable on hash match
+            const htmlRes = await httpRequest(port, '/');
+            const clientHash = getClientScriptVersionHash();
+            assert.ok(htmlRes.text.includes(`/api/plugins/baibaoku/v1/client.js?v=${clientHash}`));
+
+            const clImm = await httpRequest(port, `/api/plugins/baibaoku/v1/client.js?v=${clientHash}`);
+            assert.equal(clImm.status, 200);
+            assert.equal(clImm.headers['cache-control'], 'private, max-age=31536000, immutable');
+            assert.ok(clImm.headers.etag);
+
+            const cl304 = await httpRequest(port, `/api/plugins/baibaoku/v1/client.js?v=${clientHash}`, {
+                'if-none-match': clImm.headers.etag,
+            });
+            assert.equal(cl304.status, 304);
+
+            const clNoVer = await httpRequest(port, '/api/plugins/baibaoku/v1/client.js');
+            assert.equal(clNoVer.headers['cache-control'], 'private, no-cache');
+        } finally {
+            await new Promise((resolve) => server.close(resolve));
+            uninstallStaticAssetsHooks();
+            invalidateStaticAssetsCache();
+        }
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });

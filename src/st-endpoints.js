@@ -3488,6 +3488,10 @@ function getFastSettingsResponseKey(userHandle, settingsInfo, staticPayload) {
     ].join('\0');
 }
 
+function getFastSettingsResponseEtag(responseKey) {
+    return `bbk-sg-${crypto.createHash('sha1').update(String(responseKey || '')).digest('hex').slice(0, 24)}`;
+}
+
 function buildFastSettingsResponseCache(key, settingsInfo, cachedPayload, staticPayload) {
     const text = JSON.stringify({
         settings: settingsInfo.text,
@@ -3949,6 +3953,9 @@ function makeEarlyBridgeScript(options = {}) {
   if (typeof state.requests.extensionManifest !== 'number') state.requests.extensionManifest = 0;
   if (typeof state.requests.extensionManifestRefresh !== 'number') state.requests.extensionManifestRefresh = 0;
   if (typeof state.requests.settingsPrefetch !== 'number') state.requests.settingsPrefetch = 0;
+  if (typeof state.requests.settingsIdbHit !== 'number') state.requests.settingsIdbHit = 0;
+  if (typeof state.requests.saveLoadedSkip !== 'number') state.requests.saveLoadedSkip = 0;
+  if (typeof state.requests.versionCacheHit !== 'number') state.requests.versionCacheHit = 0;
   if (typeof state.requests.templateBundle !== 'number') state.requests.templateBundle = 0;
   if (typeof state.requests.templateHit !== 'number') state.requests.templateHit = 0;
   if (typeof state.requests.localeVersioned !== 'number') state.requests.localeVersioned = 0;
@@ -3960,6 +3967,9 @@ function makeEarlyBridgeScript(options = {}) {
   state.lastWorldInfoMutationAt = typeof state.lastWorldInfoMutationAt === 'number' ? state.lastWorldInfoMutationAt : 0;
   state.settingsSaveCache = state.settingsSaveCache || null;
   state.settingsSavePending = null;
+  state.lastSyncedSettingsText = typeof state.lastSyncedSettingsText === 'string' ? state.lastSyncedSettingsText : null;
+  state.versionCache = state.versionCache || null;
+  state.versionPending = null;
   state.settingsRequestHeaders = state.settingsRequestHeaders || null;
   state.recentChatsPrefetch = null;
   state.recentChatsPrefetchStarted = false;
@@ -4936,6 +4946,105 @@ function makeEarlyBridgeScript(options = {}) {
     return headers;
   }
 
+  var IDB_SETTINGS_DB_NAME = 'baibaoku_settings_cache_v1';
+  var IDB_SETTINGS_STORE_NAME = 'entries';
+  var idbSettingsDbPromise = null;
+  var idbSettingsPreloadPromise = null;
+  var idbSettingsPreloadKey = '';
+
+  function getIdbSettingsCacheKey() {
+    return 'fast-get:' + (state.lazyThemeLoadingEnabled !== false ? 'lazy' : 'full');
+  }
+
+  function openIdbSettingsDb() {
+    if (idbSettingsDbPromise) return idbSettingsDbPromise;
+    if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.open !== 'function') {
+      return Promise.resolve(null);
+    }
+    idbSettingsDbPromise = new Promise(function (resolve) {
+      try {
+        var req = indexedDB.open(IDB_SETTINGS_DB_NAME, 1);
+        req.onupgradeneeded = function () {
+          try {
+            var db = req.result;
+            if (!db.objectStoreNames.contains(IDB_SETTINGS_STORE_NAME)) {
+              db.createObjectStore(IDB_SETTINGS_STORE_NAME);
+            }
+          } catch (_) {}
+        };
+        req.onsuccess = function () { resolve(req.result || null); };
+        req.onerror = function () { resolve(null); };
+        req.onblocked = function () { resolve(null); };
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    return idbSettingsDbPromise;
+  }
+
+  function readIdbSettingsEntryRaw(key) {
+    return openIdbSettingsDb().then(function (db) {
+      if (!db) return null;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(IDB_SETTINGS_STORE_NAME, 'readonly');
+          var store = tx.objectStore(IDB_SETTINGS_STORE_NAME);
+          var getReq = store.get(key);
+          getReq.onsuccess = function () {
+            var val = getReq.result;
+            if (val && typeof val.etag === 'string' && val.etag && typeof val.text === 'string' && val.text.length > 2) {
+              resolve(val);
+            } else {
+              resolve(null);
+            }
+          };
+          getReq.onerror = function () { resolve(null); };
+        } catch (_) {
+          resolve(null);
+        }
+      });
+    }).catch(function () { return null; });
+  }
+
+  function preloadIdbSettingsCache() {
+    var key = getIdbSettingsCacheKey();
+    if (idbSettingsPreloadPromise && idbSettingsPreloadKey === key) {
+      return idbSettingsPreloadPromise;
+    }
+    idbSettingsPreloadKey = key;
+    idbSettingsPreloadPromise = readIdbSettingsEntryRaw(key);
+    return idbSettingsPreloadPromise;
+  }
+
+  function readIdbSettingsCache(timeoutMs) {
+    var key = getIdbSettingsCacheKey();
+    var p = (idbSettingsPreloadPromise && idbSettingsPreloadKey === key)
+      ? idbSettingsPreloadPromise
+      : preloadIdbSettingsCache();
+    var limit = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 300;
+    return Promise.race([
+      p,
+      new Promise(function (resolve) { setTimeout(function () { resolve(null); }, limit); }),
+    ]).catch(function () { return null; });
+  }
+
+  function writeIdbSettingsCache(key, etag, text) {
+    if (!key || !etag || typeof text !== 'string' || text.length <= 2) return;
+    idbSettingsPreloadKey = key;
+    idbSettingsPreloadPromise = Promise.resolve({ etag: etag, text: text, savedAt: Date.now() });
+    openIdbSettingsDb().then(function (db) {
+      if (!db) return;
+      try {
+        var tx = db.transaction(IDB_SETTINGS_STORE_NAME, 'readwrite');
+        tx.objectStore(IDB_SETTINGS_STORE_NAME).put({ etag: etag, text: text, savedAt: Date.now() }, key);
+      } catch (_) {}
+    }).catch(function () {});
+  }
+
+  if (state.settingsAccelerationEnabled !== false) {
+    preloadIdbSettingsCache();
+  }
+
   function startSettingsGetPrefetch(reason) {
     if (state.settingsAccelerationEnabled === false) return null;
     if (state.settingsGetCache || state.settingsGetPending) return state.settingsGetPending;
@@ -4947,20 +5056,48 @@ function makeEarlyBridgeScript(options = {}) {
       headers.set('x-baibaoku-lazy-themes', '1');
     }
     var cacheVersion = state.settingsGetCacheVersion;
+    var idbKey = getIdbSettingsCacheKey();
     state.requests.settingsPrefetch += 1;
     state.lastSettingsGetPrefetchReason = reason || 'unknown';
     state.lastSettingsGetPrefetchStartedAt = Date.now();
 
-    var pending = rawFetch(FAST_SETTINGS_GET, {
-      method: 'POST',
-      cache: 'no-store',
-      headers: headers,
-      body: '{}',
-    }).then(function (response) {
-      if (!response || !response.ok) {
-        throw new Error('Settings prefetch failed: ' + (response ? response.status : 'no response'));
+    var pending = readIdbSettingsCache(300).then(function (idbEntry) {
+      if (idbEntry && idbEntry.etag && typeof idbEntry.text === 'string') {
+        headers.set('x-baibaoku-settings-etag', idbEntry.etag);
       }
-      return cacheSettingsGetResponse(response, cacheVersion);
+      return rawFetch(FAST_SETTINGS_GET, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: headers,
+        body: '{}',
+      }).then(function (response) {
+        if (!response) {
+          throw new Error('Settings prefetch failed: no response');
+        }
+        if (response.status === 204) {
+          var serverEtag = response.headers.get('x-baibaoku-settings-etag') || '';
+          if (idbEntry && serverEtag && serverEtag === idbEntry.etag) {
+            state.requests.settingsIdbHit += 1;
+            return cacheSettingsGetText(idbEntry.text, response, cacheVersion, 'hit', idbKey);
+          }
+          headers.delete('x-baibaoku-settings-etag');
+          return rawFetch(FAST_SETTINGS_GET, {
+            method: 'POST',
+            cache: 'no-store',
+            headers: headers,
+            body: '{}',
+          }).then(function (retryResp) {
+            if (!retryResp || !retryResp.ok) {
+              throw new Error('Settings prefetch retry failed: ' + (retryResp ? retryResp.status : 'no response'));
+            }
+            return cacheSettingsGetResponse(retryResp, cacheVersion, idbKey);
+          });
+        }
+        if (!response.ok) {
+          throw new Error('Settings prefetch failed: ' + response.status);
+        }
+        return cacheSettingsGetResponse(response, cacheVersion, idbKey);
+      });
     }).then(function (cache) {
       if (cache) {
         state.lastSettingsGetPrefetchFinishedAt = Date.now();
@@ -5083,7 +5220,7 @@ function makeEarlyBridgeScript(options = {}) {
 
   function maybePrefetchRecentChatsFromSettings(data) {
     if (state.recentChatsPrefetchStarted) return;
-    if (state.recentChatListEnabled === false) return;
+    if (state.recentChatListAccelerationEnabled === false) return;
     if (!state.settingsRequestHeaders || !data || typeof data.settings !== 'string') return;
     state.recentChatsPrefetchStarted = true;
     try {
@@ -5140,6 +5277,9 @@ function makeEarlyBridgeScript(options = {}) {
 
   function captureSettingsGetPayload(data, cache) {
     if (!data || typeof data !== 'object') return data;
+    if (typeof data.settings === 'string' && data.settings.length > 2) {
+      state.lastSyncedSettingsText = data.settings;
+    }
     if (Array.isArray(data.themes)) {
       state.lazyThemesArray = data.themes;
       state.lazyThemeCurrentName = getSettingsThemeNameFromPayload(data) || state.lazyThemeCurrentName || '';
@@ -5492,21 +5632,33 @@ function makeEarlyBridgeScript(options = {}) {
     await refreshCachedExtensionManifest(name);
   }
 
-  async function cacheSettingsGetResponse(response, cacheVersion) {
-    var text = await response.clone().text();
+  function cacheSettingsGetText(text, response, cacheVersion, idbStatus, idbKey) {
     var headers = {};
-    response.headers.forEach(function (value, key) {
-      if (!/^content-encoding$/i.test(key) && !/^content-length$/i.test(key)) {
-        headers[key] = value;
-      }
-    });
+    if (response && response.headers) {
+      response.headers.forEach(function (value, key) {
+        if (!/^content-encoding$/i.test(key) && !/^content-length$/i.test(key)) {
+          headers[key] = value;
+        }
+      });
+    }
+    if (!headers['content-type']) {
+      headers['content-type'] = 'application/json; charset=utf-8';
+    }
+    if (idbStatus) {
+      headers['x-baibaoku-settings-idb'] = idbStatus;
+    }
     var cache = {
       text: text,
       headers: headers,
-      status: response.status,
-      statusText: response.statusText,
+      status: 200,
+      statusText: 'OK',
       savedAt: Date.now(),
     };
+
+    var etag = headers['x-baibaoku-settings-etag'] || '';
+    if (idbStatus !== 'hit' && etag && typeof text === 'string' && text.length > 2) {
+      writeIdbSettingsCache(idbKey || getIdbSettingsCacheKey(), etag, text);
+    }
 
     if (typeof cacheVersion === 'number' && cacheVersion !== state.settingsGetCacheVersion) {
       state.lastStaleSettingsGetCacheAt = Date.now();
@@ -5517,6 +5669,11 @@ function makeEarlyBridgeScript(options = {}) {
 
     state.settingsGetCache = cache;
     return state.settingsGetCache;
+  }
+
+  async function cacheSettingsGetResponse(response, cacheVersion, idbKey) {
+    var text = await response.clone().text();
+    return cacheSettingsGetText(text, response, cacheVersion, 'miss', idbKey);
   }
 
   async function cacheSettingsSaveResponse(response, saveKey) {
@@ -5822,16 +5979,83 @@ function makeEarlyBridgeScript(options = {}) {
         }
       }
 
+      if (route.kind === 'version') {
+        if (state.versionCache) {
+          state.requests.frontendCache += 1;
+          state.requests.versionCacheHit += 1;
+          return new Response(state.versionCache.text, {
+            status: 200,
+            statusText: 'OK',
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'x-baibaoku-version-cache': 'hit',
+            },
+          });
+        }
+        if (state.versionPending) {
+          var pendingVersionText = await state.versionPending;
+          if (typeof pendingVersionText === 'string') {
+            state.requests.frontendCache += 1;
+            state.requests.versionCacheHit += 1;
+            return new Response(pendingVersionText, {
+              status: 200,
+              statusText: 'OK',
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'x-baibaoku-version-cache': 'pending',
+              },
+            });
+          }
+        }
+      }
+
       var fastInit = await makeFastInit(input, init, method);
 
+      var directIdbEntry = null;
+      var directIdbKey = '';
       if (route.kind === 'get') {
         if (state.lazyThemeLoadingEnabled !== false) {
           fastInit.headers.set('x-baibaoku-lazy-themes', '1');
         }
         rememberSettingsRequestHeaders(fastInit.headers);
+        directIdbKey = getIdbSettingsCacheKey();
+        directIdbEntry = await readIdbSettingsCache(300);
+        if (directIdbEntry && directIdbEntry.etag && typeof directIdbEntry.text === 'string') {
+          fastInit.headers.set('x-baibaoku-settings-etag', directIdbEntry.etag);
+        }
       }
 
       if (route.kind === 'save') {
+        var rawSaveText = await bodyToText(fastInit.body);
+        var formattedSaveText = null;
+        if (rawSaveText !== null) {
+          var parsedSaveObj = parseJsonOrNull(rawSaveText);
+          if (parsedSaveObj !== null && typeof parsedSaveObj === 'object') {
+            try {
+              formattedSaveText = JSON.stringify(parsedSaveObj, null, 4);
+            } catch (_) {}
+          }
+        }
+        if (
+          formattedSaveText !== null
+          && !state.settingsSavePending
+          && typeof state.lastSyncedSettingsText === 'string'
+          && formattedSaveText === state.lastSyncedSettingsText
+        ) {
+          state.requests.frontendCache += 1;
+          state.requests.saveFrontendCache += 1;
+          state.requests.saveLoadedSkip += 1;
+          return new Response(JSON.stringify({ result: 'ok', skipped: true }), {
+            status: 200,
+            statusText: 'OK',
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'x-baibaoku-save-skipped': 'true',
+              'x-baibaoku-frontend-cache': 'loaded-skip',
+            },
+          });
+        }
+
         var saveKey = await getSettingsSaveKey(fastInit.body);
         if (saveKey && state.settingsSavePending && state.settingsSavePending.key === saveKey) {
           state.requests.frontendCache += 1;
@@ -5870,11 +6094,15 @@ function makeEarlyBridgeScript(options = {}) {
 
         var saveResponse = await saveResponsePromise;
         if (saveResponse && saveResponse.ok) {
+          if (formattedSaveText !== null) {
+            state.lastSyncedSettingsText = formattedSaveText;
+          }
           if (saveResponse.headers.get('x-baibaoku-save-skipped') !== 'true') {
             clearSettingsGetCache('save');
           }
           return saveResponse;
         }
+        state.lastSyncedSettingsText = null;
         return callOriginal(input, init);
       }
 
@@ -5899,14 +6127,45 @@ function makeEarlyBridgeScript(options = {}) {
       }
 
       var response = await rawFetch(route.fastPath, fastInit);
+      if (route.kind === 'get' && response && response.status === 204) {
+        var directServerEtag = response.headers.get('x-baibaoku-settings-etag') || '';
+        if (directIdbEntry && directServerEtag && directServerEtag === directIdbEntry.etag) {
+          state.requests.settingsIdbHit += 1;
+          var directIdbVersion = state.settingsGetCacheVersion;
+          var directIdbCache = cacheSettingsGetText(directIdbEntry.text, response, directIdbVersion, 'hit', directIdbKey);
+          if (!directIdbCache) {
+            return decorateSettingsGetResponse(new Response(null, {
+              status: 200,
+              statusText: 'OK',
+              headers: { 'content-type': 'application/json; charset=utf-8', 'x-baibaoku-settings-idb': 'hit' },
+            }), directIdbEntry.text, null);
+          }
+          return makeCachedSettingsGetResponse(directIdbCache, 'idb-hit');
+        }
+        fastInit.headers.delete('x-baibaoku-settings-etag');
+        response = await rawFetch(route.fastPath, fastInit);
+      }
       if (response && response.ok) {
+        if (route.kind === 'version') {
+          state.versionPending = response.clone().text().then(function (vText) {
+            if (vText) {
+              state.versionCache = { text: vText, savedAt: Date.now() };
+            }
+            return vText;
+          }).catch(function () {
+            return null;
+          }).finally(function () {
+            state.versionPending = null;
+          });
+          return response;
+        }
         if (route.kind === 'get') {
           var settingsGetCacheVersion = state.settingsGetCacheVersion;
           // Capture response text once; even if settingsGetCacheVersion bumped mid-flight
           // (e.g. from an unrelated saveSettingsDebounced), still return this fresh response
           // instead of falling back to ST's uncached /api/settings/get and re-downloading 56MB!
           var staleFallbackText = null;
-          state.settingsGetPending = cacheSettingsGetResponse(response.clone(), settingsGetCacheVersion)
+          state.settingsGetPending = cacheSettingsGetResponse(response.clone(), settingsGetCacheVersion, directIdbKey)
             .catch(function (error) {
               state.requests.errors += 1;
               state.lastCacheError = error && error.message ? error.message : String(error);
@@ -6493,6 +6752,33 @@ export function registerStEndpoints(router, manager) {
             const staticPayload = await getStaticSettingsPayload();
             metrics.staticMs = Date.now() - staticStartedAt;
 
+            const responseKey = getFastSettingsResponseKey(userHandle, settingsInfo, staticPayload);
+            const responseEtag = getFastSettingsResponseEtag(responseKey);
+            const clientSettingsEtag = String(req.get('x-baibaoku-settings-etag') || '').trim();
+
+            if (clientSettingsEtag && clientSettingsEtag === responseEtag) {
+                metrics.responseMs = 0;
+                metrics.responseCache = 'etag-hit';
+                metrics.totalMs = Date.now() - startedAt;
+
+                res.set('Cache-Control', 'no-cache');
+                setSafeHeader(res, 'X-Baibaoku-Settings-Etag', responseEtag);
+                setSafeHeader(res, 'X-Baibaoku-Elapsed-Ms', metrics.totalMs);
+                setSafeHeader(res, 'X-Baibaoku-Settings-Cache', metrics.settingsCache);
+                setSafeHeader(res, 'X-Baibaoku-Payload-Cache', metrics.payloadCache);
+                setSafeHeader(res, 'X-Baibaoku-Payload-Theme-Mode', metrics.payloadThemeMode || SETTINGS_THEME_MODE_FULL);
+                setSafeHeader(res, 'X-Baibaoku-Response-Cache', metrics.responseCache);
+                setSafeHeader(res, 'X-Baibaoku-Response-Encoding', 'none');
+                res.set('Server-Timing', [
+                    `settings;dur=${metrics.settingsMs}`,
+                    `payload;dur=${metrics.payloadMs}`,
+                    `static;dur=${metrics.staticMs}`,
+                    `response;dur=0`,
+                    `total;dur=${metrics.totalMs}`,
+                ].join(', '));
+                return res.status(204).end();
+            }
+
             const responseStartedAt = Date.now();
             const response = await getFastSettingsResponse(
                 req,
@@ -6511,6 +6797,7 @@ export function registerStEndpoints(router, manager) {
                 res.set('Content-Encoding', 'gzip');
                 res.set('Vary', 'Accept-Encoding');
             }
+            setSafeHeader(res, 'X-Baibaoku-Settings-Etag', responseEtag);
             setSafeHeader(res, 'X-Baibaoku-Elapsed-Ms', metrics.totalMs);
             setSafeHeader(res, 'X-Baibaoku-Settings-Cache', metrics.settingsCache);
             setSafeHeader(res, 'X-Baibaoku-Payload-Cache', metrics.payloadCache);

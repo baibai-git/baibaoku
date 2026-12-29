@@ -29,6 +29,7 @@ const SEND_FILE_PATCH_SYMBOL = Symbol.for('baibaoku.staticAssets.sendFilePatched
 const SET_HEADER_PATCH_SYMBOL = Symbol.for('baibaoku.staticAssets.setHeaderPatched');
 
 const IMMUTABLE_CACHE_CONTROL = 'private, max-age=31536000, immutable';
+const THUMBNAIL_CACHE_CONTROL = 'private, max-age=300, stale-while-revalidate=86400';
 const NO_CACHE_CONTROL = 'private, no-cache, must-revalidate';
 const ETAG_STAT_PATTERN = /^W\/"([0-9a-f]+-[0-9a-f]+)"$/i;
 const STAT_TOKEN_PATTERN = /^[0-9a-f]+-[0-9a-f]+$/i;
@@ -70,6 +71,10 @@ function getAssetsBasePath() {
 
 function getEarlyBridgeBasePath() {
     return `/api/plugins/${PLUGIN_ID}/v1/early/bridge.js`;
+}
+
+function getClientScriptBasePath() {
+    return `/api/plugins/${PLUGIN_ID}/v1/client.js`;
 }
 
 function acceptsGzipEncoding(req) {
@@ -320,12 +325,27 @@ async function buildEnhancedIndexSnapshot(req, { publicDir, stRoot, userConfig }
         }
     }
 
+    // 5b. Versioned client.js URL if runtimeOptions provides hash helper
+    let clientJsUrl = null;
+    let clientJsHash = '';
+    if (typeof runtimeOptions?.getClientScriptVersionHash === 'function') {
+        try {
+            clientJsHash = String(runtimeOptions.getClientScriptVersionHash() || '').trim();
+            if (clientJsHash) {
+                clientJsUrl = `${getClientScriptBasePath()}?v=${encodeURIComponent(clientJsHash)}`;
+            }
+        } catch {
+            clientJsUrl = null;
+        }
+    }
+
     // 6. Client bootstrap config consumed by early/bridge.js
     const clientBootstrapData = {
         enabled: true,
         templateBundleUrl: `${assetsBase}/templates.json?v=${templatesBundle.hash}`,
         templatePaths: templatesBundle.paths,
         locales: coreScan.locales,
+        ...(clientJsUrl ? { clientJsUrl } : {}),
     };
 
     const signature = hashTextShort(
@@ -337,6 +357,7 @@ async function buildEnhancedIndexSnapshot(req, { publicDir, stRoot, userConfig }
             coreScan.signature,
             thirdPartySignature,
             earlyBridgeHash,
+            clientJsHash,
             importMapSupported ? 'im1' : 'im0',
             manifestBundleEnabled ? 'mb1' : 'mb0',
         ].join('|'),
@@ -538,6 +559,7 @@ export function installStaticAssetsHooks(options = {}) {
         publicDir,
         getUserConfig: options.getUserConfig || null,
         getEarlyBridgeVersionHash: options.getEarlyBridgeVersionHash || null,
+        getClientScriptVersionHash: options.getClientScriptVersionHash || null,
     };
 
     const responseProto = express.response;
@@ -547,16 +569,24 @@ export function installStaticAssetsHooks(options = {}) {
         const patchedSetHeader = function patchedBaibaokuSetHeader(name, value) {
             if (typeof name === 'string' && name.toLowerCase() === 'etag') {
                 const req = this.req;
-                const reqToken = req?.query?._bbk_v;
-                if (
-                    req
-                    && (req.method === 'GET' || req.method === 'HEAD')
-                    && typeof reqToken === 'string'
-                    && STAT_TOKEN_PATTERN.test(reqToken)
-                ) {
-                    const match = ETAG_STAT_PATTERN.exec(String(value || ''));
-                    if (match && match[1].toLowerCase() === reqToken.toLowerCase()) {
-                        origSetHeader.call(this, 'Cache-Control', IMMUTABLE_CACHE_CONTROL);
+                if (req && (req.method === 'GET' || req.method === 'HEAD')) {
+                    const reqToken = req.query?._bbk_v;
+                    if (typeof reqToken === 'string' && STAT_TOKEN_PATTERN.test(reqToken)) {
+                        const match = ETAG_STAT_PATTERN.exec(String(value || ''));
+                        if (match && match[1].toLowerCase() === reqToken.toLowerCase()) {
+                            origSetHeader.call(this, 'Cache-Control', IMMUTABLE_CACHE_CONTROL);
+                        }
+                    } else if (
+                        runtimeOptions
+                        && String(req.originalUrl || '').startsWith('/thumbnail?')
+                        && String(req.query?.baibaoku_raw || '') !== '1'
+                        && this.statusCode < 400
+                        && userEnabledCache.get(getUserHandle(req)) !== false
+                    ) {
+                        const currentCc = String(this.getHeader('cache-control') || '').toLowerCase();
+                        if (!currentCc || (currentCc.includes('max-age=0') && !currentCc.includes('no-cache') && !currentCc.includes('no-store'))) {
+                            origSetHeader.call(this, 'Cache-Control', THUMBNAIL_CACHE_CONTROL);
+                        }
                     }
                 }
             }

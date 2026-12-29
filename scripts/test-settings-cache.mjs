@@ -996,3 +996,197 @@ test('fast-get supports ETag 204 conditional validation, IndexedDB replay, fast-
     }
 });
 
+test('fast-get end-to-end delta sync preserves sequential A+B edits, deletions, rest updates, verifySig fallback, and multi-user scope isolation', async () => {
+    const fixtureA = createFakeUserFixture();
+    const fixtureB = createFakeUserFixture();
+    try {
+        // Populate 4 OpenAI presets in User A (replace default PresetOne with 4 distinct presets)
+        fs.rmSync(path.join(fixtureA.directories.openAI_Settings, 'PresetOne.json'), { force: true });
+        const bigUnchangedBody = JSON.stringify({ temperature: 0.9, prompts: [{ id: 'big', content: 'UNCHANGED_PAYLOAD_'.repeat(200) }] });
+        fs.writeFileSync(path.join(fixtureA.directories.openAI_Settings, 'PresetA.json'), JSON.stringify({ temp: 0.1, ver: 'a-v1' }));
+        fs.writeFileSync(path.join(fixtureA.directories.openAI_Settings, 'PresetB.json'), JSON.stringify({ temp: 0.2, ver: 'b-v1' }));
+        fs.writeFileSync(path.join(fixtureA.directories.openAI_Settings, 'PresetC.json'), JSON.stringify({ temp: 0.3, ver: 'c-v1' }));
+        fs.writeFileSync(path.join(fixtureA.directories.openAI_Settings, 'PresetKeep.json'), bigUnchangedBody);
+
+        // User B has completely different settings & preset
+        fs.writeFileSync(path.join(fixtureB.directories.root, 'settings.json'), JSON.stringify({ power_user: { theme: 'ThemeA' }, username: 'UserB' }, null, 4));
+
+        const { invoke } = createFakeRouter();
+        const { script } = getEarlyBridgeScriptAndHash({
+            settingsAccelerationEnabled: true,
+            lazyThemeLoadingEnabled: true,
+            staticAssetsAccelerationEnabled: false,
+            recentChatListAccelerationEnabled: false,
+        });
+
+        const idbStore = new Map();
+        const createMockIdb = () => ({
+            open() {
+                const req = {};
+                queueMicrotask(() => {
+                    req.result = {
+                        objectStoreNames: { contains: () => true },
+                        createObjectStore() {},
+                        transaction() {
+                            return {
+                                objectStore() {
+                                    return {
+                                        get(k) {
+                                            const r = {};
+                                            queueMicrotask(() => { r.result = idbStore.get(k); r.onsuccess?.(); });
+                                            return r;
+                                        },
+                                        put(v, k) { idbStore.set(k, v); },
+                                        delete(k) { idbStore.delete(k); },
+                                    };
+                                },
+                            };
+                        },
+                    };
+                    req.onupgradeneeded?.();
+                    req.onsuccess?.();
+                });
+                return req;
+            },
+        });
+
+        let activeFixture = fixtureA;
+        let activeUserHandle = 'userA';
+        const serverResponsesLog = [];
+
+        const runBrowserLoad = async () => {
+            const sb = {
+                location: { origin: 'https://delta.test', href: 'https://delta.test/', hostname: 'delta.test' },
+                document: { documentElement: null, head: null, createElement: () => ({ style: {} }), getElementById: () => null },
+                indexedDB: createMockIdb(),
+                Headers, Request, Response, URL, Blob, TextEncoder, setTimeout, clearTimeout, console,
+                fetch: async (input, init = {}) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const hdrObj = {};
+                    new Headers(init.headers).forEach((v, k) => { hdrObj[k] = v; });
+                    if (url.endsWith('/v1/settings/fast-get')) {
+                        const reqBody = typeof init.body === 'string' && init.body ? JSON.parse(init.body) : {};
+                        const res = await invoke('POST', '/v1/settings/fast-get', {
+                            directories: activeFixture.directories,
+                            userHandle: activeUserHandle,
+                            headers: hdrObj,
+                            body: reqBody,
+                        });
+                        serverResponsesLog.push({
+                            status: res.statusCode,
+                            cache: res.headers['x-baibaoku-response-cache'],
+                            delta: res.headers['x-baibaoku-settings-delta'],
+                            changedPresets: res.headers['x-baibaoku-delta-changed-presets'],
+                            rawLen: typeof res.rawBody === 'string' ? res.rawBody.length : (Buffer.isBuffer(res.rawBody) ? res.rawBody.length : 0),
+                            rawBody: res.rawBody,
+                        });
+                        return new Response(res.statusCode === 204 ? null : res.rawBody, {
+                            status: res.statusCode,
+                            headers: res.headers,
+                        });
+                    }
+                    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+                },
+            };
+            sb.window = sb;
+            sb.globalThis = sb;
+            vm.runInNewContext(script, sb, { filename: 'early-bridge.js' });
+            const resp = await sb.fetch('/api/settings/get', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'x-csrf-token': 'tok' },
+                body: '{}',
+            });
+            const data = await resp.json();
+            await new Promise((r) => setTimeout(r, 25));
+            return { sb, resp, data };
+        };
+
+        // 1. Cold load: full 200 populates IDB with manifest & scope
+        const load1 = await runBrowserLoad();
+        assert.equal(serverResponsesLog.at(-1).status, 200);
+        assert.equal(serverResponsesLog.at(-1).delta, undefined);
+        assert.equal(load1.data.openai_setting_names.length, 4);
+        assert.ok(idbStore.get('fast-get:lazy')?.manifest?.v, 'IDB record must store delta manifest after cold load');
+        assert.match(idbStore.get('fast-get:lazy')?.scope || '', /^bbk-sc-/);
+
+        // 2. Normal daily play: ONLY settings.json changed (presets untouched!)
+        await invoke('POST', '/v1/settings/fast-save', {
+            directories: fixtureA.directories,
+            userHandle: 'userA',
+            body: { power_user: { theme: 'ThemeB' }, username: 'Tester', lastChat: 'chat-42' },
+        });
+        const load2 = await runBrowserLoad();
+        const log2 = serverResponsesLog.at(-1);
+        assert.equal(log2.status, 200);
+        assert.equal(log2.delta, '1', 'settings-only change must return delta response');
+        assert.equal(log2.changedPresets, '0', 'untouched OpenAI presets must NOT be retransmitted');
+        assert.ok(!String(log2.rawBody).includes('UNCHANGED_PAYLOAD_'), 'delta body must omit unchanged PresetKeep bytes');
+        assert.equal(load2.sb.__baibaokuEarlyBridge.requests.settingsDeltaHit, 1);
+        assert.equal(JSON.parse(load2.data.settings).lastChat, 'chat-42');
+        assert.equal(load2.data.openai_settings[load2.data.openai_setting_names.indexOf('PresetKeep')], bigUnchangedBody);
+
+        // 3. Immediate reload with NO further changes hits 204 (0 bytes)!
+        const load3 = await runBrowserLoad();
+        assert.equal(serverResponsesLog.at(-1).status, 204);
+        assert.equal(load3.sb.__baibaokuEarlyBridge.requests.settingsIdbHit, 1);
+        assert.equal(JSON.parse(load3.data.settings).lastChat, 'chat-42');
+
+        // 4. Sequential A + B edits + deletion + addition + world_names update (leaving PresetKeep untouched!)
+        await invoke('POST', '/v1/settings/fast-save', {
+            directories: fixtureA.directories,
+            userHandle: 'userA',
+            body: { power_user: { theme: 'ThemeB' }, username: 'Tester', editA: true, editB: true },
+        });
+        fs.writeFileSync(path.join(fixtureA.directories.openAI_Settings, 'PresetA.json'), JSON.stringify({ temp: 0.1, ver: 'a-v2' }));
+        fs.writeFileSync(path.join(fixtureA.directories.openAI_Settings, 'PresetB.json'), JSON.stringify({ temp: 0.2, ver: 'b-v2' }));
+        fs.rmSync(path.join(fixtureA.directories.openAI_Settings, 'PresetC.json'), { force: true });
+        fs.writeFileSync(path.join(fixtureA.directories.openAI_Settings, 'PresetD.json'), JSON.stringify({ temp: 0.4, ver: 'd-v1' }));
+        fs.writeFileSync(path.join(fixtureA.directories.worlds, 'Gamma.json'), JSON.stringify({ entries: {} }));
+
+        // Force server payload scan to pick up offline disk edits (in real ST, preset/WI endpoints mark dirty)
+        closeStEndpointCaches();
+
+        const load4 = await runBrowserLoad();
+        const log4 = serverResponsesLog.at(-1);
+        assert.equal(log4.status, 200);
+        assert.equal(log4.delta, '1', '3 changed/added presets out of 4 (<= maxDeltaPresets=10) must use delta');
+        assert.equal(log4.changedPresets, '3');
+        assert.ok(!String(log4.rawBody).includes('UNCHANGED_PAYLOAD_'), 'PresetKeep must still be reused from IDB');
+        assert.equal(load4.sb.__baibaokuEarlyBridge.requests.settingsDeltaHit, 1);
+
+        const s4 = JSON.parse(load4.data.settings);
+        assert.equal(s4.editA, true, 'edit A in settings.json must survive');
+        assert.equal(s4.editB, true, 'edit B in settings.json must survive');
+        assert.ok(load4.data.world_names.includes('Gamma'), 'new world info must appear in rest');
+        assert.deepEqual([...load4.data.openai_setting_names].sort(), ['PresetA', 'PresetB', 'PresetD', 'PresetKeep']);
+        assert.equal(JSON.parse(load4.data.openai_settings[load4.data.openai_setting_names.indexOf('PresetA')]).ver, 'a-v2');
+        assert.equal(JSON.parse(load4.data.openai_settings[load4.data.openai_setting_names.indexOf('PresetB')]).ver, 'b-v2');
+        assert.equal(JSON.parse(load4.data.openai_settings[load4.data.openai_setting_names.indexOf('PresetD')]).ver, 'd-v1');
+        assert.equal(load4.data.openai_settings[load4.data.openai_setting_names.indexOf('PresetKeep')], bigUnchangedBody);
+
+        // 5. Corrupted local IndexedDB text triggers verifySig mismatch -> automatic clean full 200 recovery!
+        const corrupted = { ...idbStore.get('fast-get:lazy') };
+        corrupted.text = corrupted.text.replace('UNCHANGED_PAYLOAD_', 'CORRUPTED_BYTES___');
+        corrupted.etag = 'bbk-sg-stale-force-delta';
+        idbStore.set('fast-get:lazy', corrupted);
+
+        const beforeCount = serverResponsesLog.length;
+        const load5 = await runBrowserLoad();
+        assert.equal(load5.sb.__baibaokuEarlyBridge.requests.settingsDeltaVerifyFail, 1, 'corrupted base must fail verifySig');
+        assert.equal(serverResponsesLog.length, beforeCount + 2, 'must transparently retry clean full 200 after verify failure');
+        assert.equal(serverResponsesLog.at(-1).delta, undefined, 'retry must be full 200');
+        assert.equal(load5.data.openai_settings[load5.data.openai_setting_names.indexOf('PresetKeep')], bigUnchangedBody, 'recovered payload must be 100% intact');
+
+        // 6. Multi-user account switch (User A -> User B on same browser IDB): scope mismatch returns full User B data!
+        activeFixture = fixtureB;
+        activeUserHandle = 'userB';
+        const load6 = await runBrowserLoad();
+        assert.equal(serverResponsesLog.at(-1).delta, undefined, 'different user scope must never receive User A delta');
+        assert.equal(JSON.parse(load6.data.settings).username, 'UserB');
+    } finally {
+        closeStEndpointCaches();
+        fs.rmSync(fixtureA.root, { recursive: true, force: true });
+        fs.rmSync(fixtureB.root, { recursive: true, force: true });
+    }
+});
+

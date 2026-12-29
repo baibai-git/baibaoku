@@ -122,6 +122,8 @@ const settingsFileCaches = new Map();
 const settingsSaveLocks = new Map();
 // Cache structure: Map<userHandle, { key: string, gzipBuffer?: Buffer, text?: string, gzipPromise?: Promise<Buffer> }>
 const settingsResponseCaches = new Map();
+// Cache structure: Map<userHandle, { payloadKey: string, restSig: string, restObj: Object, openaiNames: string[], openaiSigs: string[], openaiOrderStr: string }>
+const settingsDeltaPayloadCaches = new Map();
 // Debounce timers for settings response persistence and warmup per user.
 const settingsResponsePersistTimers = new Map();
 const settingsResponseWarmupTimers = new Map();
@@ -3493,6 +3495,148 @@ function getFastSettingsResponseEtag(responseKey) {
     return `bbk-sg-${crypto.createHash('sha1').update(String(responseKey || '')).digest('hex').slice(0, 24)}`;
 }
 
+function getFastSettingsScope(settingsPath, themeMode) {
+    return `bbk-sc-${crypto.createHash('sha1').update(`${settingsPath || ''}\0${themeMode || SETTINGS_THEME_MODE_FULL}`).digest('hex').slice(0, 12)}`;
+}
+
+function fastContentSig(str) {
+    if (typeof str !== 'string') return '';
+    let h1 = 2166136261;
+    let h2 = 335903614;
+    for (let i = 0; i < str.length; i += 1) {
+        const c = str.charCodeAt(i);
+        h1 ^= c;
+        h1 = Math.imul(h1, 16777619);
+        h2 ^= (c + i);
+        h2 = Math.imul(h2, 2246822519);
+        h2 = (h2 << 13) | (h2 >>> 19);
+    }
+    return `${str.length.toString(36)}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
+function buildRestCanonicalString(obj) {
+    const keys = Object.keys(obj)
+        .filter((k) => k !== 'settings' && k !== 'openai_settings' && k !== 'openai_setting_names' && obj[k] !== undefined)
+        .sort();
+    const parts = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        parts[i] = `${JSON.stringify(k)}:${JSON.stringify(obj[k])}`;
+    }
+    return `{${parts.join(',')}}`;
+}
+
+function getOrBuildDeltaPayloadMeta(userHandle, cachedPayload, staticPayload) {
+    const userCache = getSettingsUserCache(userHandle);
+    const payloadKey = `${userCache.payloadCacheKey || userCache.payloadBuiltAt}\0${hashSettingsJson(staticPayload)}`;
+    const existing = settingsDeltaPayloadCaches.get(userHandle);
+    if (existing && existing.payloadKey === payloadKey) {
+        return existing;
+    }
+
+    const restObj = {};
+    for (const [k, v] of Object.entries(cachedPayload || {})) {
+        if (k !== 'settings' && k !== 'openai_settings' && k !== 'openai_setting_names' && v !== undefined) {
+            restObj[k] = v;
+        }
+    }
+    for (const [k, v] of Object.entries(staticPayload || {})) {
+        if (k !== 'settings' && k !== 'openai_settings' && k !== 'openai_setting_names' && v !== undefined) {
+            restObj[k] = v;
+        }
+    }
+    const restSig = fastContentSig(buildRestCanonicalString(restObj));
+
+    const openaiNames = Array.isArray(cachedPayload?.openai_setting_names)
+        ? cachedPayload.openai_setting_names.map((n) => String(n))
+        : [];
+    const openaiContents = Array.isArray(cachedPayload?.openai_settings)
+        ? cachedPayload.openai_settings
+        : [];
+    const openaiSigs = new Array(openaiNames.length);
+    const orderParts = new Array(openaiNames.length);
+    for (let i = 0; i < openaiNames.length; i += 1) {
+        const raw = typeof openaiContents[i] === 'string' ? openaiContents[i] : '';
+        const sig = fastContentSig(raw);
+        openaiSigs[i] = sig;
+        orderParts[i] = `${openaiNames[i]}=${sig}`;
+    }
+
+    const meta = {
+        payloadKey,
+        restSig,
+        restObj,
+        openaiNames,
+        openaiSigs,
+        openaiOrderStr: orderParts.join('\n'),
+    };
+    settingsDeltaPayloadCaches.set(userHandle, meta);
+    return meta;
+}
+
+function tryBuildFastSettingsDelta(req, userHandle, settingsInfo, cachedPayload, staticPayload, responseEtag, responseScope) {
+    const reqDelta = req?.body?.__baibaokuDelta;
+    if (!reqDelta || typeof reqDelta !== 'object' || reqDelta.v !== 1) {
+        return null;
+    }
+    if (!responseScope || reqDelta.scope !== responseScope) {
+        return null;
+    }
+    const clientOpenai = reqDelta.o && typeof reqDelta.o === 'object' && !Array.isArray(reqDelta.o)
+        ? reqDelta.o
+        : null;
+    if (!clientOpenai) {
+        return null;
+    }
+
+    const meta = getOrBuildDeltaPayloadMeta(userHandle, cachedPayload, staticPayload);
+    const settingsStr = typeof settingsInfo?.text === 'string' ? settingsInfo.text : '';
+    const settingsSig = fastContentSig(settingsStr);
+    const verifySig = fastContentSig(`${settingsSig}\0${meta.restSig}\0${meta.openaiOrderStr}`);
+
+    const openaiContents = Array.isArray(cachedPayload?.openai_settings) ? cachedPayload.openai_settings : [];
+    const openaiChanged = {};
+    let changedPresetCount = 0;
+    const totalPresets = meta.openaiNames.length;
+    const maxDeltaPresets = Math.max(10, Math.ceil(totalPresets * 0.6));
+
+    for (let i = 0; i < totalPresets; i += 1) {
+        const name = meta.openaiNames[i];
+        if (!Object.prototype.hasOwnProperty.call(clientOpenai, name) || clientOpenai[name] !== meta.openaiSigs[i]) {
+            changedPresetCount += 1;
+            if (totalPresets > 0 && changedPresetCount > maxDeltaPresets) {
+                return null;
+            }
+            openaiChanged[name] = typeof openaiContents[i] === 'string' ? openaiContents[i] : '';
+        }
+    }
+
+    const deltaBody = {
+        __baibaokuDelta: 1,
+        etag: responseEtag,
+        scope: responseScope,
+        verifySig,
+        s: settingsSig,
+        r: meta.restSig,
+        openaiNames: meta.openaiNames,
+        openaiChanged,
+    };
+
+    if (reqDelta.s !== settingsSig) {
+        deltaBody.settings = settingsStr;
+    }
+    if (reqDelta.r !== meta.restSig) {
+        deltaBody.rest = meta.restObj;
+    }
+
+    return {
+        text: JSON.stringify(deltaBody),
+        changedPresetCount,
+        settingsChanged: reqDelta.s !== settingsSig,
+        restChanged: reqDelta.r !== meta.restSig,
+    };
+}
+
 function buildFastSettingsResponseCache(key, settingsInfo, cachedPayload, staticPayload) {
     const text = JSON.stringify({
         settings: settingsInfo.text,
@@ -3968,6 +4112,8 @@ function makeEarlyBridgeScript(options = {}) {
   if (typeof state.requests.extensionManifestRefresh !== 'number') state.requests.extensionManifestRefresh = 0;
   if (typeof state.requests.settingsPrefetch !== 'number') state.requests.settingsPrefetch = 0;
   if (typeof state.requests.settingsIdbHit !== 'number') state.requests.settingsIdbHit = 0;
+  if (typeof state.requests.settingsDeltaHit !== 'number') state.requests.settingsDeltaHit = 0;
+  if (typeof state.requests.settingsDeltaVerifyFail !== 'number') state.requests.settingsDeltaVerifyFail = 0;
   if (typeof state.requests.saveLoadedSkip !== 'number') state.requests.saveLoadedSkip = 0;
   if (typeof state.requests.versionCacheHit !== 'number') state.requests.versionCacheHit = 0;
   if (typeof state.requests.startupPrefetch !== 'number') state.requests.startupPrefetch = 0;
@@ -5047,21 +5193,269 @@ function makeEarlyBridgeScript(options = {}) {
     ]).catch(function () { return null; });
   }
 
-  function writeIdbSettingsCache(key, etag, text) {
-    if (!key || !etag || typeof text !== 'string' || text.length <= 2) return;
-    idbSettingsPreloadKey = key;
-    idbSettingsPreloadPromise = Promise.resolve({ etag: etag, text: text, savedAt: Date.now() });
+  function fastContentSig(str) {
+    if (typeof str !== 'string') return '';
+    var h1 = 2166136261;
+    var h2 = 335903614;
+    for (var i = 0; i < str.length; i += 1) {
+      var c = str.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 16777619);
+      h2 ^= (c + i);
+      h2 = Math.imul(h2, 2246822519);
+      h2 = (h2 << 13) | (h2 >>> 19);
+    }
+    return str.length.toString(36) + ':' + (h1 >>> 0).toString(16) + ':' + (h2 >>> 0).toString(16);
+  }
+
+  function buildRestCanonicalString(obj) {
+    var keys = Object.keys(obj).filter(function (k) {
+      return k !== 'settings' && k !== 'openai_settings' && k !== 'openai_setting_names' && obj[k] !== undefined;
+    }).sort();
+    var parts = new Array(keys.length);
+    for (var i = 0; i < keys.length; i += 1) {
+      var k = keys[i];
+      parts[i] = JSON.stringify(k) + ':' + JSON.stringify(obj[k]);
+    }
+    return '{' + parts.join(',') + '}';
+  }
+
+  function computeSettingsDeltaManifest(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    var settingsStr = typeof obj.settings === 'string' ? obj.settings : '';
+    var s = fastContentSig(settingsStr);
+    var r = fastContentSig(buildRestCanonicalString(obj));
+    var names = Array.isArray(obj.openai_setting_names) ? obj.openai_setting_names : [];
+    var contents = Array.isArray(obj.openai_settings) ? obj.openai_settings : [];
+    var o = Object.create(null);
+    var orderParts = new Array(names.length);
+    for (var i = 0; i < names.length; i += 1) {
+      var name = String(names[i]);
+      var raw = typeof contents[i] === 'string' ? contents[i] : '';
+      var sig = fastContentSig(raw);
+      o[name] = sig;
+      orderParts[i] = name + '=' + sig;
+    }
+    var v = fastContentSig(s + '\\0' + r + '\\0' + orderParts.join('\\n'));
+    return { s: s, r: r, o: o, v: v };
+  }
+
+  function applySettingsDeltaToBase(baseText, delta) {
+    if (!delta || delta.__baibaokuDelta !== 1 || typeof delta.verifySig !== 'string' || !Array.isArray(delta.openaiNames)) {
+      return null;
+    }
+    var baseObj = parseJsonOrNull(baseText);
+    if (!baseObj || typeof baseObj !== 'object' || Array.isArray(baseObj)) {
+      return null;
+    }
+    var merged = {};
+    if (delta.rest && typeof delta.rest === 'object' && !Array.isArray(delta.rest)) {
+      Object.assign(merged, delta.rest);
+    } else {
+      var baseKeys = Object.keys(baseObj);
+      for (var bi = 0; bi < baseKeys.length; bi += 1) {
+        var bk = baseKeys[bi];
+        if (bk !== 'settings' && bk !== 'openai_settings' && bk !== 'openai_setting_names') {
+          merged[bk] = baseObj[bk];
+        }
+      }
+    }
+    merged.settings = typeof delta.settings === 'string' ? delta.settings : baseObj.settings;
+
+    var baseNames = Array.isArray(baseObj.openai_setting_names) ? baseObj.openai_setting_names : [];
+    var baseContents = Array.isArray(baseObj.openai_settings) ? baseObj.openai_settings : [];
+    var baseOpenaiMap = Object.create(null);
+    for (var oi = 0; oi < baseNames.length; oi += 1) {
+      baseOpenaiMap[String(baseNames[oi])] = typeof baseContents[oi] === 'string' ? baseContents[oi] : '';
+    }
+
+    var changedMap = delta.openaiChanged && typeof delta.openaiChanged === 'object' ? delta.openaiChanged : {};
+    var nextNames = new Array(delta.openaiNames.length);
+    var nextContents = new Array(delta.openaiNames.length);
+    for (var ni = 0; ni < delta.openaiNames.length; ni += 1) {
+      var pName = String(delta.openaiNames[ni]);
+      nextNames[ni] = pName;
+      if (hasOwn(changedMap, pName)) {
+        nextContents[ni] = typeof changedMap[pName] === 'string' ? changedMap[pName] : '';
+      } else if (hasOwn(baseOpenaiMap, pName)) {
+        nextContents[ni] = baseOpenaiMap[pName];
+      } else {
+        return null;
+      }
+    }
+    merged.openai_setting_names = nextNames;
+    merged.openai_settings = nextContents;
+
+    var actualManifest = computeSettingsDeltaManifest(merged);
+    if (!actualManifest || actualManifest.v !== delta.verifySig) {
+      return null;
+    }
+    return {
+      text: JSON.stringify(merged),
+      manifest: actualManifest,
+    };
+  }
+
+  function deleteIdbSettingsCache(key) {
+    if (!key) return;
+    if (idbSettingsPreloadKey === key) {
+      idbSettingsPreloadPromise = Promise.resolve(null);
+    }
     openIdbSettingsDb().then(function (db) {
       if (!db) return;
       try {
         var tx = db.transaction(IDB_SETTINGS_STORE_NAME, 'readwrite');
-        tx.objectStore(IDB_SETTINGS_STORE_NAME).put({ etag: etag, text: text, savedAt: Date.now() }, key);
+        var store = tx.objectStore(IDB_SETTINGS_STORE_NAME);
+        if (typeof store.delete === 'function') {
+          store.delete(key);
+        }
       } catch (_) {}
     }).catch(function () {});
   }
 
+  function writeIdbSettingsCache(key, etag, scope, text, precomputedManifest) {
+    if (!key || !etag || typeof text !== 'string' || text.length <= 2) return;
+    var persistRecord = function (manifest) {
+      var record = {
+        etag: etag,
+        scope: scope || '',
+        text: text,
+        manifest: manifest || null,
+        savedAt: Date.now(),
+      };
+      idbSettingsPreloadKey = key;
+      idbSettingsPreloadPromise = Promise.resolve(record);
+      openIdbSettingsDb().then(function (db) {
+        if (!db) return;
+        try {
+          var tx = db.transaction(IDB_SETTINGS_STORE_NAME, 'readwrite');
+          tx.objectStore(IDB_SETTINGS_STORE_NAME).put(record, key);
+        } catch (_) {}
+      }).catch(function () {});
+    };
+
+    if (precomputedManifest) {
+      persistRecord(precomputedManifest);
+      return;
+    }
+    // Defer manifest computation by one microtask so the first-load response is handed to ST immediately.
+    Promise.resolve().then(function () {
+      var manifest = null;
+      if (scope) {
+        var parsed = parseJsonOrNull(text);
+        if (parsed) {
+          manifest = computeSettingsDeltaManifest(parsed);
+        }
+      }
+      persistRecord(manifest);
+    }).catch(function () {
+      persistRecord(null);
+    });
+  }
+
   if (state.settingsAccelerationEnabled !== false) {
     preloadIdbSettingsCache();
+  }
+
+  function buildFastSettingsRequestBody(idbEntry) {
+    if (
+      idbEntry
+      && typeof idbEntry.scope === 'string'
+      && idbEntry.scope
+      && idbEntry.manifest
+      && typeof idbEntry.manifest.s === 'string'
+      && typeof idbEntry.manifest.r === 'string'
+      && idbEntry.manifest.o
+      && typeof idbEntry.manifest.o === 'object'
+    ) {
+      try {
+        return JSON.stringify({
+          __baibaokuDelta: {
+            v: 1,
+            scope: idbEntry.scope,
+            s: idbEntry.manifest.s,
+            r: idbEntry.manifest.r,
+            o: idbEntry.manifest.o,
+          },
+        });
+      } catch (_) {}
+    }
+    return '{}';
+  }
+
+  async function resolveFastSettingsResponseWithIdb(headers, idbKey, cacheVersion) {
+    var idbEntry = await readIdbSettingsCache(300);
+    if (idbEntry && idbEntry.etag && typeof idbEntry.text === 'string') {
+      headers.set('x-baibaoku-settings-etag', idbEntry.etag);
+    }
+    var reqBody = buildFastSettingsRequestBody(idbEntry);
+    var response = await rawFetch(FAST_SETTINGS_GET, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: headers,
+      body: reqBody,
+    });
+    if (!response) {
+      throw new Error('Settings fast-get failed: no response');
+    }
+
+    if (response.status === 204) {
+      var serverEtag = response.headers.get('x-baibaoku-settings-etag') || '';
+      if (idbEntry && serverEtag && serverEtag === idbEntry.etag) {
+        state.requests.settingsIdbHit += 1;
+        return {
+          cache: cacheSettingsGetText(idbEntry.text, response, cacheVersion, 'hit', idbKey, idbEntry.scope, idbEntry.manifest),
+          fallbackText: idbEntry.text,
+          response: response,
+        };
+      }
+      headers.delete('x-baibaoku-settings-etag');
+      response = await rawFetch(FAST_SETTINGS_GET, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: headers,
+        body: '{}',
+      });
+    } else if (response.ok && response.headers.get('x-baibaoku-settings-delta') === '1') {
+      var applied = null;
+      try {
+        if (idbEntry && typeof idbEntry.text === 'string') {
+          var deltaPayload = await response.clone().json();
+          applied = applySettingsDeltaToBase(idbEntry.text, deltaPayload);
+        }
+      } catch (_) {
+        applied = null;
+      }
+      if (applied && typeof applied.text === 'string') {
+        state.requests.settingsDeltaHit += 1;
+        var deltaScope = response.headers.get('x-baibaoku-settings-scope') || (idbEntry && idbEntry.scope) || '';
+        return {
+          cache: cacheSettingsGetText(applied.text, response, cacheVersion, 'delta', idbKey, deltaScope, applied.manifest),
+          fallbackText: applied.text,
+          response: response,
+        };
+      }
+      // Checksum or base mismatch: discard local cache and fetch a clean full payload transparently.
+      state.requests.settingsDeltaVerifyFail += 1;
+      deleteIdbSettingsCache(idbKey);
+      headers.delete('x-baibaoku-settings-etag');
+      response = await rawFetch(FAST_SETTINGS_GET, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: headers,
+        body: '{}',
+      });
+    }
+
+    if (!response || !response.ok) {
+      throw new Error('Settings fast-get failed: ' + (response ? response.status : 'no response'));
+    }
+    var fullText = await response.clone().text();
+    return {
+      cache: cacheSettingsGetText(fullText, response, cacheVersion, 'miss', idbKey, null, null),
+      fallbackText: fullText,
+      response: response,
+    };
   }
 
   function startSettingsGetPrefetch(reason) {
@@ -5080,48 +5474,12 @@ function makeEarlyBridgeScript(options = {}) {
     state.lastSettingsGetPrefetchReason = reason || 'unknown';
     state.lastSettingsGetPrefetchStartedAt = Date.now();
 
-    var pending = readIdbSettingsCache(300).then(function (idbEntry) {
-      if (idbEntry && idbEntry.etag && typeof idbEntry.text === 'string') {
-        headers.set('x-baibaoku-settings-etag', idbEntry.etag);
-      }
-      return rawFetch(FAST_SETTINGS_GET, {
-        method: 'POST',
-        cache: 'no-store',
-        headers: headers,
-        body: '{}',
-      }).then(function (response) {
-        if (!response) {
-          throw new Error('Settings prefetch failed: no response');
-        }
-        if (response.status === 204) {
-          var serverEtag = response.headers.get('x-baibaoku-settings-etag') || '';
-          if (idbEntry && serverEtag && serverEtag === idbEntry.etag) {
-            state.requests.settingsIdbHit += 1;
-            return cacheSettingsGetText(idbEntry.text, response, cacheVersion, 'hit', idbKey);
-          }
-          headers.delete('x-baibaoku-settings-etag');
-          return rawFetch(FAST_SETTINGS_GET, {
-            method: 'POST',
-            cache: 'no-store',
-            headers: headers,
-            body: '{}',
-          }).then(function (retryResp) {
-            if (!retryResp || !retryResp.ok) {
-              throw new Error('Settings prefetch retry failed: ' + (retryResp ? retryResp.status : 'no response'));
-            }
-            return cacheSettingsGetResponse(retryResp, cacheVersion, idbKey);
-          });
-        }
-        if (!response.ok) {
-          throw new Error('Settings prefetch failed: ' + response.status);
-        }
-        return cacheSettingsGetResponse(response, cacheVersion, idbKey);
-      });
-    }).then(function (cache) {
-      if (cache) {
+    var pending = resolveFastSettingsResponseWithIdb(headers, idbKey, cacheVersion).then(function (result) {
+      if (result && result.cache) {
         state.lastSettingsGetPrefetchFinishedAt = Date.now();
+        return result.cache;
       }
-      return cache;
+      return null;
     }).catch(function (error) {
       state.requests.errors += 1;
       state.lastSettingsGetPrefetchError = error && error.message ? error.message : String(error);
@@ -5761,11 +6119,11 @@ function makeEarlyBridgeScript(options = {}) {
     await refreshCachedExtensionManifest(name);
   }
 
-  function cacheSettingsGetText(text, response, cacheVersion, idbStatus, idbKey) {
+  function cacheSettingsGetText(text, response, cacheVersion, idbStatus, idbKey, scopeOverride, precomputedManifest) {
     var headers = {};
     if (response && response.headers) {
       response.headers.forEach(function (value, key) {
-        if (!/^content-encoding$/i.test(key) && !/^content-length$/i.test(key)) {
+        if (!/^content-encoding$/i.test(key) && !/^content-length$/i.test(key) && !/^x-baibaoku-settings-delta$/i.test(key)) {
           headers[key] = value;
         }
       });
@@ -5785,8 +6143,9 @@ function makeEarlyBridgeScript(options = {}) {
     };
 
     var etag = headers['x-baibaoku-settings-etag'] || '';
+    var scope = scopeOverride || headers['x-baibaoku-settings-scope'] || '';
     if (idbStatus !== 'hit' && etag && typeof text === 'string' && text.length > 2) {
-      writeIdbSettingsCache(idbKey || getIdbSettingsCacheKey(), etag, text);
+      writeIdbSettingsCache(idbKey || getIdbSettingsCacheKey(), etag, scope, text, precomputedManifest);
     }
 
     if (typeof cacheVersion === 'number' && cacheVersion !== state.settingsGetCacheVersion) {
@@ -5798,11 +6157,6 @@ function makeEarlyBridgeScript(options = {}) {
 
     state.settingsGetCache = cache;
     return state.settingsGetCache;
-  }
-
-  async function cacheSettingsGetResponse(response, cacheVersion, idbKey) {
-    var text = await response.clone().text();
-    return cacheSettingsGetText(text, response, cacheVersion, 'miss', idbKey);
   }
 
   async function cacheSettingsSaveResponse(response, saveKey) {
@@ -6167,18 +6521,44 @@ function makeEarlyBridgeScript(options = {}) {
 
       var fastInit = await makeFastInit(input, init, method);
 
-      var directIdbEntry = null;
-      var directIdbKey = '';
       if (route.kind === 'get') {
         if (state.lazyThemeLoadingEnabled !== false) {
           fastInit.headers.set('x-baibaoku-lazy-themes', '1');
         }
         rememberSettingsRequestHeaders(fastInit.headers);
-        directIdbKey = getIdbSettingsCacheKey();
-        directIdbEntry = await readIdbSettingsCache(300);
-        if (directIdbEntry && directIdbEntry.etag && typeof directIdbEntry.text === 'string') {
-          fastInit.headers.set('x-baibaoku-settings-etag', directIdbEntry.etag);
+        var directIdbKey = getIdbSettingsCacheKey();
+        var directCacheVersion = state.settingsGetCacheVersion;
+        var directResolved = null;
+        state.settingsGetPending = resolveFastSettingsResponseWithIdb(fastInit.headers, directIdbKey, directCacheVersion)
+          .then(function (result) {
+            directResolved = result;
+            return result ? result.cache : null;
+          })
+          .catch(function (error) {
+            state.requests.errors += 1;
+            state.lastCacheError = error && error.message ? error.message : String(error);
+            state.settingsGetCache = null;
+            throw error;
+          })
+          .finally(function () {
+            state.settingsGetPending = null;
+          });
+        var directCache = await state.settingsGetPending;
+        if (!directCache) {
+          var directFallbackText = directResolved && typeof directResolved.fallbackText === 'string'
+            ? directResolved.fallbackText
+            : null;
+          if (typeof directFallbackText === 'string') {
+            return decorateSettingsGetResponse(new Response(null, {
+              status: 200,
+              statusText: 'OK',
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+            }), directFallbackText, null);
+          }
+          return callOriginal(input, init);
         }
+        var directMode = (directCache.headers && directCache.headers['x-baibaoku-settings-idb']) || 'miss';
+        return makeCachedSettingsGetResponse(directCache, directMode === 'hit' ? 'idb-hit' : directMode === 'delta' ? 'delta-hit' : 'miss');
       }
 
       if (route.kind === 'save') {
@@ -6290,24 +6670,6 @@ function makeEarlyBridgeScript(options = {}) {
       }
 
       var response = await rawFetch(route.fastPath, fastInit);
-      if (route.kind === 'get' && response && response.status === 204) {
-        var directServerEtag = response.headers.get('x-baibaoku-settings-etag') || '';
-        if (directIdbEntry && directServerEtag && directServerEtag === directIdbEntry.etag) {
-          state.requests.settingsIdbHit += 1;
-          var directIdbVersion = state.settingsGetCacheVersion;
-          var directIdbCache = cacheSettingsGetText(directIdbEntry.text, response, directIdbVersion, 'hit', directIdbKey);
-          if (!directIdbCache) {
-            return decorateSettingsGetResponse(new Response(null, {
-              status: 200,
-              statusText: 'OK',
-              headers: { 'content-type': 'application/json; charset=utf-8', 'x-baibaoku-settings-idb': 'hit' },
-            }), directIdbEntry.text, null);
-          }
-          return makeCachedSettingsGetResponse(directIdbCache, 'idb-hit');
-        }
-        fastInit.headers.delete('x-baibaoku-settings-etag');
-        response = await rawFetch(route.fastPath, fastInit);
-      }
       if (response && response.ok) {
         if (route.kind === 'version') {
           state.versionPending = response.clone().text().then(function (vText) {
@@ -6322,33 +6684,7 @@ function makeEarlyBridgeScript(options = {}) {
           });
           return response;
         }
-        if (route.kind === 'get') {
-          var settingsGetCacheVersion = state.settingsGetCacheVersion;
-          // Capture response text once; even if settingsGetCacheVersion bumped mid-flight
-          // (e.g. from an unrelated saveSettingsDebounced), still return this fresh response
-          // instead of falling back to ST's uncached /api/settings/get and re-downloading 56MB!
-          var staleFallbackText = null;
-          state.settingsGetPending = cacheSettingsGetResponse(response.clone(), settingsGetCacheVersion, directIdbKey)
-            .catch(function (error) {
-              state.requests.errors += 1;
-              state.lastCacheError = error && error.message ? error.message : String(error);
-              state.settingsGetCache = null;
-              throw error;
-            })
-            .finally(function () {
-              state.settingsGetPending = null;
-            });
-          var settingsGetCache = await state.settingsGetPending;
-          if (!settingsGetCache) {
-            staleFallbackText = await response.text();
-            return decorateSettingsGetResponse(new Response(null, {
-              status: response.status || 200,
-              statusText: response.statusText || 'OK',
-              headers: response.headers,
-            }), staleFallbackText, null);
-          }
-          return makeCachedSettingsGetResponse(settingsGetCache, 'miss');
-        } else if (route.kind === 'characters') {
+        if (route.kind === 'characters') {
           var characterData = await response.clone().json().catch(function () { return null; });
           if (!Array.isArray(characterData)) {
             throw new Error('Fast character list returned a non-array payload');
@@ -6486,6 +6822,7 @@ export function closeStEndpointCaches() {
     settingsFileCaches.clear();
     settingsSaveLocks.clear();
     settingsResponseCaches.clear();
+    settingsDeltaPayloadCaches.clear();
     for (const scheduler of settingsBackupSchedulers.values()) {
         if (scheduler.timer) {
             clearTimeout(scheduler.timer);
@@ -6917,6 +7254,7 @@ export function registerStEndpoints(router, manager) {
 
             const responseKey = getFastSettingsResponseKey(userHandle, settingsInfo, staticPayload);
             const responseEtag = getFastSettingsResponseEtag(responseKey);
+            const responseScope = getFastSettingsScope(settingsInfo.path, metrics.payloadThemeMode || (lazyThemes ? SETTINGS_THEME_MODE_LAZY : SETTINGS_THEME_MODE_FULL));
             const clientSettingsEtag = String(req.get('x-baibaoku-settings-etag') || '').trim();
 
             if (clientSettingsEtag && clientSettingsEtag === responseEtag) {
@@ -6926,6 +7264,7 @@ export function registerStEndpoints(router, manager) {
 
                 res.set('Cache-Control', 'no-cache');
                 setSafeHeader(res, 'X-Baibaoku-Settings-Etag', responseEtag);
+                setSafeHeader(res, 'X-Baibaoku-Settings-Scope', responseScope);
                 setSafeHeader(res, 'X-Baibaoku-Elapsed-Ms', metrics.totalMs);
                 setSafeHeader(res, 'X-Baibaoku-Settings-Cache', metrics.settingsCache);
                 setSafeHeader(res, 'X-Baibaoku-Payload-Cache', metrics.payloadCache);
@@ -6940,6 +7279,58 @@ export function registerStEndpoints(router, manager) {
                     `total;dur=${metrics.totalMs}`,
                 ].join(', '));
                 return res.status(204).end();
+            }
+
+            const deltaStartedAt = Date.now();
+            const deltaResult = tryBuildFastSettingsDelta(
+                req,
+                userHandle,
+                settingsInfo,
+                cachedPayload,
+                staticPayload,
+                responseEtag,
+                responseScope,
+            );
+            if (deltaResult) {
+                let deltaBody = deltaResult.text;
+                let deltaEncoding = 'identity';
+                if (acceptsGzipEncoding(req) && Buffer.byteLength(deltaResult.text, 'utf8') >= 1024) {
+                    try {
+                        deltaBody = await gzipAsync(Buffer.from(deltaResult.text, 'utf8'));
+                        deltaEncoding = 'gzip';
+                    } catch {
+                        deltaBody = deltaResult.text;
+                        deltaEncoding = 'identity';
+                    }
+                }
+                metrics.responseMs = Date.now() - deltaStartedAt;
+                metrics.responseCache = 'delta-hit';
+                metrics.totalMs = Date.now() - startedAt;
+
+                res.type('application/json; charset=utf-8');
+                res.set('Cache-Control', 'no-cache');
+                if (deltaEncoding === 'gzip') {
+                    res.set('Content-Encoding', 'gzip');
+                    res.set('Vary', 'Accept-Encoding');
+                }
+                setSafeHeader(res, 'X-Baibaoku-Settings-Delta', '1');
+                setSafeHeader(res, 'X-Baibaoku-Settings-Etag', responseEtag);
+                setSafeHeader(res, 'X-Baibaoku-Settings-Scope', responseScope);
+                setSafeHeader(res, 'X-Baibaoku-Delta-Changed-Presets', deltaResult.changedPresetCount);
+                setSafeHeader(res, 'X-Baibaoku-Elapsed-Ms', metrics.totalMs);
+                setSafeHeader(res, 'X-Baibaoku-Settings-Cache', metrics.settingsCache);
+                setSafeHeader(res, 'X-Baibaoku-Payload-Cache', metrics.payloadCache);
+                setSafeHeader(res, 'X-Baibaoku-Payload-Theme-Mode', metrics.payloadThemeMode || SETTINGS_THEME_MODE_FULL);
+                setSafeHeader(res, 'X-Baibaoku-Response-Cache', metrics.responseCache);
+                setSafeHeader(res, 'X-Baibaoku-Response-Encoding', deltaEncoding);
+                res.set('Server-Timing', [
+                    `settings;dur=${metrics.settingsMs}`,
+                    `payload;dur=${metrics.payloadMs}`,
+                    `static;dur=${metrics.staticMs}`,
+                    `response;dur=${metrics.responseMs}`,
+                    `total;dur=${metrics.totalMs}`,
+                ].join(', '));
+                return res.send(deltaBody);
             }
 
             const responseStartedAt = Date.now();
@@ -6961,6 +7352,7 @@ export function registerStEndpoints(router, manager) {
                 res.set('Vary', 'Accept-Encoding');
             }
             setSafeHeader(res, 'X-Baibaoku-Settings-Etag', responseEtag);
+            setSafeHeader(res, 'X-Baibaoku-Settings-Scope', responseScope);
             setSafeHeader(res, 'X-Baibaoku-Elapsed-Ms', metrics.totalMs);
             setSafeHeader(res, 'X-Baibaoku-Settings-Cache', metrics.settingsCache);
             setSafeHeader(res, 'X-Baibaoku-Payload-Cache', metrics.payloadCache);
